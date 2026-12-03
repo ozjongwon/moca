@@ -5,7 +5,7 @@ from typing import Annotated
 import typer
 from rich.console import Console
 
-from moca import __version__  # keep in sync with pyproject.toml
+from moca import __version__  # single-sourced from installed package metadata
 
 app = typer.Typer(
     name="moca",

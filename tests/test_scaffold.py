@@ -1,6 +1,7 @@
 """Smoke tests for the harness skeleton: entry point behavior and module layout."""
 
 import importlib
+import shutil
 import subprocess
 import sys
 
@@ -42,10 +43,19 @@ def test_all_module_packages_importable() -> None:
         assert importlib.import_module(name) is not None, f"cannot import {name}"
 
 
-def test_console_script_entry_point_resolves() -> None:
-    """`python -m moca --version` proves the entry module resolves like the script does."""
+def test_python_dash_m_entry_point_works() -> None:
+    """`python -m moca --version` runs the same main() as the console script."""
     proc = subprocess.run(
         [sys.executable, "-m", "moca", "--version"], capture_output=True, text=True
     )
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == f"moca {__version__}"
+
+
+def test_console_script_on_path() -> None:
+    """The installed `moca` script from [project.scripts] resolves and runs."""
+    moca = shutil.which("moca")
+    assert moca is not None, "moca console script not on PATH (run inside the uv venv)"
+    proc = subprocess.run([moca, "--version"], capture_output=True, text=True)
     assert proc.returncode == 0
     assert proc.stdout.strip() == f"moca {__version__}"

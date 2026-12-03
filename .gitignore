@@ -8,5 +8,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Project-level moca state (user-level state lives under ~/.moca/)
-.moca/
+# Project-level moca state: sessions are local; config/skills under .moca/ may be committed
+.moca/sessions/
