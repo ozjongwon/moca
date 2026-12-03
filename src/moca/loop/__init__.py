@@ -19,6 +19,7 @@ from moca.provider import (
     ProviderStreamError,
     TextDelta,
     ToolCall,
+    Usage,
 )
 from moca.safety import ALLOW
 from moca.tools import ToolContext, ToolRegistry
@@ -60,6 +61,7 @@ class TurnResult:
     reply: str
     steps: int
     stopped_at_cap: bool = False
+    steps_usage: list[Usage] = field(default_factory=list[Usage])
 
 
 @dataclass
@@ -121,6 +123,7 @@ def run_turn(
     reply_chunks: list[str] = []
     steps = 0
     stopped_at_cap = False
+    result_usage: list[Usage] = []
     tool_ctx = ToolContext(project_dir=project_dir or Path("."))
 
     while True:
@@ -145,6 +148,7 @@ def run_turn(
         # via the except below).
         pending_calls: list[ToolCall] = []
         step_text: list[str] = []
+        step_usage: Usage | None = None
         try:
             for event in provider.stream(request):
                 if isinstance(event, TextDelta):
@@ -153,11 +157,18 @@ def run_turn(
                 elif isinstance(event, ToolCall):
                     pending_calls.append(event)
                 else:  # Done — the only remaining ProviderEvent variant
+                    step_usage = event.usage
                     break
         except ProviderStreamError as exc:
             raise StepFailure(error=exc, reply_chunks=reply_chunks) from exc
 
         messages.append(_assistant_message("".join(step_text), pending_calls))
+        if step_usage is not None:
+            result_usage.append(step_usage)
+        else:
+            # Per-Step token usage is always recorded; default to zero usage
+            # when the provider emitted no usage chunk.
+            result_usage.append(Usage(input_tokens=0, output_tokens=0))
         if not pending_calls:
             emit(StepEnd(step=steps))
             break
@@ -179,4 +190,9 @@ def run_turn(
 
         emit(StepEnd(step=steps))
 
-    return TurnResult(reply="".join(reply_chunks), steps=steps, stopped_at_cap=stopped_at_cap)
+    return TurnResult(
+        reply="".join(reply_chunks),
+        steps=steps,
+        stopped_at_cap=stopped_at_cap,
+        steps_usage=result_usage,
+    )

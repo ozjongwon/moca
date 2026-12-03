@@ -1,12 +1,14 @@
 """cli: terminal I/O only — read input, render output. No harness logic here."""
 
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
 
-from moca import __version__
+from moca import __version__, transcript
 from moca.config import Config, ConfigError, ModelProfile, load_config
 from moca.loop import LoopEvent, ToolCall, ToolResultEvent
 from moca.provider import ProviderStreamError, TextDelta
@@ -16,8 +18,8 @@ app = typer.Typer(
     name="moca",
     help="Lightweight, skills-first coding agent for Debian Linux.",
     epilog=(
-        "Planned in later slices: --resume to reopen the latest session for this "
-        "directory, /model and /transcript slash commands inside a session."
+        "--resume reopens the latest transcript for this directory and "
+        "continues the conversation with full history."
     ),
 )
 console = Console()
@@ -25,30 +27,40 @@ console = Console()
 _QUIT_COMMANDS = {"/quit", "/exit", "/q"}
 
 
-@app.callback(invoke_without_command=True)
-def _cli(
-    ctx: typer.Context,
-    version: Annotated[
-        bool, typer.Option("--version", "-V", help="Show the version and exit.")
-    ] = False,
-) -> None:
-    """Run moca. With no arguments this starts the interactive REPL."""
-    if version:
-        console.print(f"moca {__version__}")
-        raise typer.Exit()
-    if ctx.invoked_subcommand is None:
-        _repl()
+def _repl(resume: bool = False) -> None:
+    """Interactive session: banner, streamed replies, /quit to exit.
 
-
-def _repl() -> None:
-    """Interactive session: banner, streamed replies, /quit to exit."""
+    With ``--resume``, replay the latest transcript for this directory
+    into a live session (UC8): messages, Active Profile, and history are
+    derived from the transcript alone.
+    """
     try:
         config = load_config(Path.cwd())
     except ConfigError as exc:
         console.print(f"[red]config error: {exc}[/red]")
         raise typer.Exit(1) from exc
 
-    profile = _default_profile(config)
+    project_dir = Path.cwd()
+    profile: ModelProfile | None = None
+    history: list[dict[str, str]] = []
+
+    if resume:
+        path = transcript.session_path(project_dir)
+        messages, state = transcript.replay(path)
+        if messages:
+            history = messages
+        # Restore Active Profile from the transcript unless no profile was
+        # ever recorded (then fall back to the config default).
+        restored = state.get("active_profile")
+        if restored and restored in config.profiles:
+            profile = config.profiles[restored]
+        elif messages:
+            console.print(
+                "[yellow]no Active Profile in transcript — using default profile[/yellow]"
+            )
+
+    if profile is None:
+        profile = _default_profile(config)
     if profile is None:
         console.print(
             "[yellow]No Model Profiles configured.[/yellow] Add ~/.moca/config.yaml "
@@ -60,8 +72,9 @@ def _repl() -> None:
     session = Session(
         profile=profile,
         provider=provider,
-        project_dir=Path.cwd(),
+        project_dir=project_dir,
         limits=config.limits,
+        history=history,
     )
     console.print(f"[bold]moca {__version__}[/bold] — {session.banner()}")
     for warning in warnings:
@@ -102,6 +115,29 @@ def _default_profile(config: Config) -> ModelProfile | None:
     if config.default_profile is None:
         return None
     return config.profiles[config.default_profile]
+
+
+@app.callback(invoke_without_command=True)
+def _cli(
+    ctx: typer.Context,
+    version: Annotated[
+        bool, typer.Option("--version", "-V", help="Show the version and exit.")
+    ] = False,
+    resume: Annotated[
+        bool,
+        typer.Option(
+            "--resume",
+            "-r",
+            help="Reopen the latest transcript for this directory and continue.",
+        ),
+    ] = False,
+) -> None:
+    """Run moca. With no arguments this starts the interactive REPL."""
+    if version:
+        console.print(f"moca {__version__}")
+        raise typer.Exit()
+    if ctx.invoked_subcommand is None:
+        _repl(resume=resume)
 
 
 def main() -> None:

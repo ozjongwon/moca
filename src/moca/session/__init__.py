@@ -1,9 +1,10 @@
 """session: owns the Active Profile, Transcript and Skill Registry for a run.
 
-One Session = one continuous conversation in one project directory. v1 scope
-(ticket #3): resolve the Active Profile, build its Provider, stream turns,
-carry Context Files (collected at session start) in the system prompt.
-Transcripts, tools and skills arrive in later slices.
+One Session = one continuous conversation in one project directory.
+Transcripts are append-only JSONL under ~/.moca/sessions/ (ticket #5):
+every turn appends user/assistant/tool_call/tool_result events, and
+``moca --resume`` replays the latest transcript for this directory into a
+live session (UC8).
 """
 
 from __future__ import annotations
@@ -11,9 +12,16 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from moca import transcript
 from moca.config import Limits, ModelProfile, resolve_api_key
 from moca.context import collect
-from moca.loop import LoopEvent, StepFailure, run_turn
+from moca.loop import (
+    LoopEvent,
+    StepFailure,
+    ToolResultEvent,
+    ToolStart,
+    run_turn,
+)
 from moca.provider import (
     Done,
     FakeProvider,
@@ -68,6 +76,7 @@ class Session:
         project_dir: Path,
         system_prompt: str = _BASE_SYSTEM_PROMPT,
         limits: Limits | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> None:
         self.profile = profile
         self.provider = provider
@@ -79,20 +88,56 @@ class Session:
         self._system_prompt = (
             system_prompt if not blocks else system_prompt + "\n\n" + "\n\n".join(blocks)
         )
-        self.history: list[dict[str, str]] = []
+        # Replayed history (from a transcript via --resume) or empty for fresh.
+        self.history: list[dict[str, str]] = list(history) if history is not None else []
+        # Append-only transcript path for this project directory (ticket #5).
+        self._transcript_path = transcript.session_path(project_dir)
         self.tools = create_default_tools(
             project_dir=project_dir, tool_output_chars=self.limits.tool_output_chars
         )
         self.safety = SafetyPolicy()
 
-    def turn(self, user_text: str, on_event: Callable[[LoopEvent], None] | None = None) -> str:
-        """Run one Turn: agent loop with tool execution, then stream the reply.
+    def turn(
+        self,
+        user_text: str,
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> str:
+        """Run one Turn: append transcript events, agent loop, stream reply.
 
-        ``on_event`` receives loop events (text deltas and per-step/tool
-        markers). Tool execution is handled inside the loop and its results are
-        fed back to the model for further steps until the model stops or the
-        step cap hits (ticket #4).
+        Records a ``user`` event, then every tool call/result as
+        ``tool_call``/``tool_result`` events, and finally an ``assistant``
+        event with the reply and per-step token usage. The transcript is the
+        source of truth for ``--resume`` (Architecture principle 4).
         """
+        transcript.append(
+            transcript.Event(type=transcript.USER, data={"content": user_text}),
+            self.project_dir,
+        )
+
+        def emit(event: LoopEvent) -> None:
+            if on_event is not None:
+                on_event(event)
+            if isinstance(event, ToolStart):
+                transcript.append(
+                    transcript.Event(
+                        type=transcript.TOOL_CALL,
+                        data={"name": event.name, "arguments": event.arguments},
+                    ),
+                    self.project_dir,
+                )
+            elif isinstance(event, ToolResultEvent):
+                transcript.append(
+                    transcript.Event(
+                        type=transcript.TOOL_RESULT,
+                        data={
+                            "name": event.name,
+                            "result": event.result,
+                            "is_error": event.is_error,
+                        },
+                    ),
+                    self.project_dir,
+                )
+
         self.history.append({"role": "user", "content": user_text})
         try:
             result = run_turn(
@@ -104,7 +149,7 @@ class Session:
                 tools=self.tools,
                 safety=self.safety,
                 max_steps=self.limits.max_steps,
-                on_event=on_event,
+                on_event=emit,
                 project_dir=self.project_dir,
             )
         except StepFailure as exc:
@@ -113,6 +158,20 @@ class Session:
             raise exc.error from exc
         reply = result.reply
         self.history.append({"role": "assistant", "content": reply})
+
+        # Record the assistant event with per-step token usage (ticket #5).
+        usage = [
+            {"input_tokens": u.input_tokens, "output_tokens": u.output_tokens}
+            for u in result.steps_usage
+        ]
+        transcript.append(
+            transcript.Event(
+                type=transcript.ASSISTANT,
+                step=result.steps,
+                data={"content": reply, "usage": usage},
+            ),
+            self.project_dir,
+        )
         return reply
 
     def banner(self) -> str:
