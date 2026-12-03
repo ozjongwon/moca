@@ -131,7 +131,7 @@ class TestRegistry:
 
     def test_unknown_tool_name_returns_error_result(self, project: Path) -> None:
         registry = create_default_tools(project_dir=project)
-        out = registry.dispatch("write", {"path": "x", "content": "y"}, ctx_for(project))
+        out = registry.dispatch("delete", {"path": "x"}, ctx_for(project))
         assert out.startswith("error: ")
         assert "unknown tool" in out
 
@@ -139,3 +139,98 @@ class TestRegistry:
         registry = create_default_tools(project_dir=project)
         out = registry.dispatch("read", {"path": "src/util.py"}, ctx_for(project))
         assert out == "value = 41\n"
+
+
+class TestWrite:
+    def test_write_creates_file_and_returns_diff(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        write = tools["write"]
+        out = run(write, project, {"path": "new.txt", "content": "hello\n"})
+        assert "new file" in out or "new file mode" in out or "+hello" in out
+        assert (project / "new.txt").read_text() == "hello\n"
+
+    def test_write_overwrites_and_returns_diff(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        write = tools["write"]
+        out = run(write, project, {"path": "src/app.py", "content": "def main():\n    return 2\n"})
+        assert "-    return 1" in out
+        assert "+    return 2" in out
+        assert (project / "src" / "app.py").read_text() == "def main():\n    return 2\n"
+
+    def test_write_preview_does_not_modify(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        write = tools["write"]
+        assert write.preview is not None
+        preview = write.preview({"path": "new.txt", "content": "preview\n"}, ctx_for(project))
+        assert "+preview" in preview
+        assert not (project / "new.txt").exists()
+
+    def test_write_path_escapes_project_dir(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        write = tools["write"]
+        out = run(write, project, {"path": "../outside.txt", "content": "x"})
+        assert out.startswith("error: ")
+
+    def test_write_path_is_directory(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        write = tools["write"]
+        out = run(write, project, {"path": "src", "content": "x"})
+        assert out.startswith("error: ")
+
+
+class TestEdit:
+    def test_edit_replaces_and_returns_diff(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        edit = tools["edit"]
+        out = run(
+            edit,
+            project,
+            {"path": "src/util.py", "old_string": "41", "new_string": "42"},
+        )
+        assert "-value = 41" in out
+        assert "+value = 42" in out
+        assert (project / "src" / "util.py").read_text() == "value = 42\n"
+
+    def test_edit_preview_does_not_modify(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        edit = tools["edit"]
+        assert edit.preview is not None
+        preview = edit.preview(
+            {"path": "src/util.py", "old_string": "41", "new_string": "42"}, ctx_for(project)
+        )
+        assert "+value = 42" in preview
+        assert (project / "src" / "util.py").read_text() == "value = 41\n"
+
+    def test_edit_old_string_not_found_is_error(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        edit = tools["edit"]
+        out = run(
+            edit,
+            project,
+            {"path": "src/util.py", "old_string": "nope", "new_string": "x"},
+        )
+        assert out.startswith("error: ")
+        assert "not found" in out
+
+    def test_edit_old_string_matches_multiple_is_error(self, project: Path) -> None:
+        (project / "src" / "dup.py").write_text("a a a\n")
+        tools = create_default_tools(project_dir=project)
+        edit = tools["edit"]
+        out = run(
+            edit,
+            project,
+            {"path": "src/dup.py", "old_string": "a", "new_string": "b"},
+        )
+        assert out.startswith("error: ")
+        assert "matches" in out
+
+    def test_edit_missing_file_is_error(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        edit = tools["edit"]
+        out = run(
+            edit,
+            project,
+            {"path": "src/nope.py", "old_string": "a", "new_string": "b"},
+        )
+        assert out.startswith("error: ")
+        assert "no such file" in out

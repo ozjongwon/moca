@@ -16,6 +16,7 @@ from moca import transcript
 from moca.config import Limits, ModelProfile, resolve_api_key
 from moca.context import collect
 from moca.loop import (
+    ApprovalEvent,
     LoopEvent,
     StepFailure,
     ToolResultEvent,
@@ -76,6 +77,7 @@ class Session:
         project_dir: Path,
         system_prompt: str = _BASE_SYSTEM_PROMPT,
         limits: Limits | None = None,
+        safety: SafetyPolicy | None = None,
         history: list[dict[str, str]] | None = None,
     ) -> None:
         self.profile = profile
@@ -104,12 +106,14 @@ class Session:
         self.tools = create_default_tools(
             project_dir=project_dir, tool_output_chars=self.limits.tool_output_chars
         )
-        self.safety = SafetyPolicy()
+        # Safety Policy from config; defaults to ship-defaults when not given.
+        self.safety = safety if safety is not None else SafetyPolicy()
 
     def turn(
         self,
         user_text: str,
         on_event: Callable[[LoopEvent], None] | None = None,
+        on_approval: Callable[[ApprovalEvent], bool] | None = None,
     ) -> str:
         """Run one Turn: append transcript events, agent loop, stream reply.
 
@@ -117,6 +121,10 @@ class Session:
         ``tool_call``/``tool_result`` events, and finally an ``assistant``
         event with the reply and per-step token usage. The transcript is the
         source of truth for ``--resume`` (Architecture principle 4).
+
+        ``on_approval``, when provided, is called for each tool call the
+        Safety Policy marks as ``ask``; returning ``True`` approves the
+        change, ``False`` rejects it and reports rejection back to the model.
         """
         transcript.append(
             transcript.Event(type=transcript.USER, data={"content": user_text}),
@@ -146,6 +154,19 @@ class Session:
                     ),
                     self.project_dir,
                 )
+            elif isinstance(event, ApprovalEvent):
+                transcript.append(
+                    transcript.Event(
+                        type=transcript.APPROVAL,
+                        data={
+                            "name": event.name,
+                            "arguments": event.arguments,
+                            "diff": event.diff,
+                            "approved": event.approved,
+                        },
+                    ),
+                    self.project_dir,
+                )
 
         self.history.append({"role": "user", "content": user_text})
         try:
@@ -159,6 +180,7 @@ class Session:
                 safety=self.safety,
                 max_steps=self.limits.max_steps,
                 on_event=emit,
+                on_approval=on_approval,
                 project_dir=self.project_dir,
             )
         except StepFailure as exc:

@@ -40,3 +40,59 @@ def test_decision_matrix() -> None:
             )
             == expected
         )
+
+
+class TestPathRules:
+    def test_path_allow_overrides_ask(self) -> None:
+        policy = SafetyPolicy(
+            path_rules={
+                "edit": {"allow": ["src/**"], "deny": []},
+            }
+        )
+        call = ToolCall(
+            id="t1",
+            name="edit",
+            arguments='{"path": "src/app.py", "old_string": "a", "new_string": "b"}',
+        )
+        assert policy.decide(call, CTX) == ALLOW
+
+    def test_path_deny_overrides_allow(self) -> None:
+        policy = SafetyPolicy(
+            path_rules={
+                "write": {"allow": ["**"], "deny": ["secrets/*"]},
+            }
+        )
+        call = ToolCall(
+            id="t1", name="write", arguments='{"path": "secrets/key.txt", "content": "x"}'
+        )
+        assert policy.decide(call, CTX) == DENY
+
+    def test_path_rules_do_not_affect_other_tools(self) -> None:
+        policy = SafetyPolicy(
+            path_rules={
+                "write": {"allow": ["src/**"], "deny": []},
+            }
+        )
+        call = ToolCall(id="t1", name="read", arguments='{"path": "secrets/key.txt"}')
+        assert policy.decide(call, CTX) == ALLOW
+
+    def test_unmatched_path_falls_back_to_tool_decision(self) -> None:
+        policy = SafetyPolicy(
+            path_rules={
+                "write": {"allow": ["src/**"], "deny": []},
+            }
+        )
+        call = ToolCall(
+            id="t1", name="write", arguments='{"path": "docs/readme.md", "content": "x"}'
+        )
+        # write is not in allowed_tools, so default is ASK; no path pattern matches.
+        assert policy.decide(call, CTX) == ASK
+
+    def test_tool_call_without_path_arg_ignores_path_rules(self) -> None:
+        policy = SafetyPolicy(
+            path_rules={
+                "bash": {"deny": ["*"]},
+            }
+        )
+        call = ToolCall(id="t1", name="bash", arguments='{"command": "echo hi"}')
+        assert policy.decide(call, CTX) == ASK

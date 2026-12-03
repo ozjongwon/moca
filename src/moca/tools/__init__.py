@@ -8,6 +8,7 @@ skill — this slice ships the read-only trio.
 
 from __future__ import annotations
 
+import difflib
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -35,12 +36,18 @@ class Tool:
 
     Per ARCHITECTURE.md, ``run(args, ctx) -> str`` returns plain text; errors
     are reported as error-text the model can read and adapt.
+
+    Tools that modify files (write, edit) may also expose ``preview``,
+    which returns the diff the change would produce *without* applying it.
+    The loop uses this to show the user a diff for Approval before anything
+    is written.
     """
 
     name: str
     description: str
     input_schema: dict[str, Any]
     run: Callable[[Mapping[str, Any], ToolContext], str]
+    preview: Callable[[Mapping[str, Any], ToolContext], str] | None = None
 
 
 def _truncate(output: str, max_chars: int) -> str:
@@ -89,10 +96,17 @@ class ToolRegistry:
 
 
 def create_default_tools(project_dir: Path, tool_output_chars: int = 20_000) -> ToolRegistry:
-    """The v1 read-only set — read, glob, grep — rooted at the project dir."""
+    """The v1 tool set — read, glob, grep plus write and edit — rooted at the project dir.
+
+    write and edit need Approval before anything is written. The tools
+    themselves never prompt; they return a unified diff so the loop/cli can
+    render it and the user can approve or reject.
+    """
     return ToolRegistry(
         tools=[
             _make_read(project_dir),
+            _make_write(project_dir),
+            _make_edit(project_dir),
             _make_glob(project_dir),
             _make_grep(project_dir),
         ],
@@ -234,3 +248,156 @@ def _make_grep(project_dir: Path) -> Tool:
         },
         run=run,
     )
+
+
+def _make_write(project_dir: Path) -> Tool:
+    """Create a new file or overwrite an existing one.
+
+    ``preview`` returns the unified diff the write would produce without
+    touching the filesystem; ``run`` applies the write and returns the same
+    diff. Nothing is written until the loop dispatches ``run`` after an
+    allow/ask decision; the tool itself never prompts.
+    """
+
+    def preview(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        path_str = _arg(args, "path")
+        content = _arg(args, "content", required=False)
+        path = _resolve(ctx.project_dir, path_str)
+        if path.is_dir():
+            return f"error: path is a directory: {path_str}"
+        current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        return _unified_diff(path_str, current, content)
+
+    @_safe_run
+    def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        path_str = _arg(args, "path")
+        content = _arg(args, "content", required=False)
+        path = _resolve(ctx.project_dir, path_str)
+        if path.is_dir():
+            return f"error: path is a directory: {path_str}"
+        current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        diff = _unified_diff(path_str, current, content)
+        path.write_text(content, encoding="utf-8")
+        return diff
+
+    return Tool(
+        name="write",
+        description=(
+            "Write (create or overwrite) a text file at a path relative to "
+            "the project directory. Returns a unified diff; the harness "
+            "prompts for Approval before the write takes effect unless the "
+            "Safety Policy allows it outright."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to the project directory",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full file content to write",
+                },
+            },
+            "required": ["path", "content"],
+        },
+        run=run,
+        preview=preview,
+    )
+
+
+def _make_edit(project_dir: Path) -> Tool:
+    """Apply a string-based edit to an existing file.
+
+    ``preview`` returns the unified diff without modifying the file;
+    ``run`` applies the edit. old_string must match exactly once; otherwise
+    the edit is rejected with an error result the model can adapt from.
+    """
+
+    def preview(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        path_str = _arg(args, "path")
+        old_string = _arg(args, "old_string")
+        new_string = _arg(args, "new_string", required=False)
+        path = _resolve(ctx.project_dir, path_str)
+        if not path.is_file():
+            return f"error: no such file: {path_str}"
+        current = path.read_text(encoding="utf-8", errors="replace")
+        count = current.count(old_string)
+        if count == 0:
+            return f"error: old_string not found in {path_str}"
+        if count > 1:
+            return f"error: old_string matches {count} times in {path_str}; make it more specific"
+        updated = current.replace(old_string, new_string, 1)
+        return _unified_diff(path_str, current, updated)
+
+    @_safe_run
+    def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        path_str = _arg(args, "path")
+        old_string = _arg(args, "old_string")
+        new_string = _arg(args, "new_string", required=False)
+        path = _resolve(ctx.project_dir, path_str)
+        if not path.is_file():
+            return f"error: no such file: {path_str}"
+        current = path.read_text(encoding="utf-8", errors="replace")
+        count = current.count(old_string)
+        if count == 0:
+            return f"error: old_string not found in {path_str}"
+        if count > 1:
+            return f"error: old_string matches {count} times in {path_str}; make it more specific"
+        updated = current.replace(old_string, new_string, 1)
+        diff = _unified_diff(path_str, current, updated)
+        path.write_text(updated, encoding="utf-8")
+        return diff
+
+    return Tool(
+        name="edit",
+        description=(
+            "Replace old_string with new_string in an existing file at a path "
+            "relative to the project directory. old_string must match exactly "
+            "once. Returns a unified diff; the harness prompts for Approval "
+            "before the edit takes effect unless the Safety Policy allows it "
+            "outright."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to the project directory",
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": "Text to find and replace (must match exactly once)",
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Text to replace old_string with",
+                },
+            },
+            "required": ["path", "old_string", "new_string"],
+        },
+        run=run,
+        preview=preview,
+    )
+
+
+def _unified_diff(path: str, current: str, updated: str) -> str:
+    """Build a unified diff between current and updated file content.
+
+    The diff header uses ``/dev/null`` for nonexistent files (create) so the
+    CLI can render it verbatim for Approval.
+    """
+    from_current = current.splitlines(keepends=True)
+    to_updated = updated.splitlines(keepends=True)
+    diff = difflib.unified_diff(
+        from_current,
+        to_updated,
+        fromfile=f"a/{path}",
+        tofile=f"b/{path}",
+        lineterm="",
+    )
+    lines = list(diff)
+    if not lines:
+        return "(no changes)"
+    return "".join(lines)

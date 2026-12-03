@@ -21,7 +21,7 @@ from moca.provider import (
     ToolCall,
     Usage,
 )
-from moca.safety import ALLOW
+from moca.safety import ASK, DENY
 from moca.tools import ToolContext, ToolRegistry
 
 StepCapMessage = (
@@ -53,7 +53,15 @@ class ToolResultEvent:
     is_error: bool
 
 
-LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent | TextDelta
+@dataclass(frozen=True)
+class ApprovalEvent:
+    name: str
+    arguments: str
+    diff: str
+    approved: bool
+
+
+LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent | TextDelta | ApprovalEvent
 
 
 @dataclass
@@ -104,6 +112,7 @@ def run_turn(
     safety: Any,
     max_steps: int = 100,
     on_event: Callable[[LoopEvent], None] | None = None,
+    on_approval: Callable[[ApprovalEvent], bool] | None = None,
     project_dir: Path | None = None,
 ) -> TurnResult:
     """Run one Turn to completion. Returns the reply text and step count.
@@ -175,17 +184,38 @@ def run_turn(
             break
 
         # Tool Calls: consult the Safety Policy, then execute or refuse.
+        # Each call is handled in order: an ``ask`` decision pauses for the
+        # caller's Approval before anything is written.
         for call in pending_calls:
             decision = safety.decide(call, tool_ctx)
             emit(ToolStart(name=call.name, arguments=call.arguments))
-            if decision != ALLOW:
-                # ask and deny both refuse in this slice: no prompter wired yet.
+            args = _parse_arguments(call.arguments)
+            if decision == DENY:
                 result_text = f"error: tool '{call.name}' is not allowed by the Safety Policy"
                 is_error = True
-            else:
-                args = _parse_arguments(call.arguments)
-                result_text = tools.dispatch(call.name, args, tool_ctx)
-                is_error = result_text.startswith("error: ")
+                emit(ToolResultEvent(name=call.name, result=result_text, is_error=True))
+                messages.append(_tool_message(call.id, result_text))
+                continue
+            if decision == ASK:
+                # Request Approval: show a diff preview, then apply or reject.
+                # Nothing is written before Approval unless the policy allows.
+                diff = _preview(tools, call.name, args, tool_ctx)
+                approval = ApprovalEvent(
+                    name=call.name,
+                    arguments=call.arguments,
+                    diff=diff,
+                    approved=False,
+                )
+                emit(approval)
+                approved = bool(on_approval and on_approval(approval))
+                if not approved:
+                    result_text = f"error: tool '{call.name}' rejected by user"
+                    is_error = True
+                    emit(ToolResultEvent(name=call.name, result=result_text, is_error=True))
+                    messages.append(_tool_message(call.id, result_text))
+                    continue
+            result_text = tools.dispatch(call.name, args, tool_ctx)
+            is_error = result_text.startswith("error: ")
             emit(ToolResultEvent(name=call.name, result=result_text, is_error=is_error))
             messages.append(_tool_message(call.id, result_text))
 
@@ -197,3 +227,20 @@ def run_turn(
         stopped_at_cap=stopped_at_cap,
         steps_usage=result_usage,
     )
+
+
+def _preview(tools: ToolRegistry, name: str, args: dict[str, Any], ctx: ToolContext) -> str:
+    """Return the diff a modifying tool would produce, without applying it.
+
+    Returns an error string when the tool has no preview or is unknown.
+    """
+    try:
+        tool = tools[name]
+    except KeyError:
+        return f"error: unknown tool '{name}'"
+    if tool.preview is None:
+        return f"error: tool '{name}' has no preview"
+    try:
+        return tool.preview(args, ctx)
+    except Exception as exc:  # surface preview failures as text
+        return f"error: preview failed for '{name}': {exc}"

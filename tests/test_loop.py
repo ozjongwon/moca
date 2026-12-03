@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from moca.loop import run_turn
+from moca.loop import ApprovalEvent, run_turn
 from moca.provider import Done, FakeProvider, ProviderEvent, TextDelta, ToolCall
 from moca.safety import ALLOW, SafetyPolicy
 from moca.tools import ToolContext, create_default_tools
@@ -247,3 +247,113 @@ class TestEvents:
         assert kinds.count("StepEnd") == 2
         assert "ToolStart" in kinds
         assert "ToolResultEvent" in kinds
+
+
+class TestApproval:
+    def test_ask_approval_applies_change(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        (project / "src").mkdir(exist_ok=True)
+        (project / "src" / "app.py").write_text("value = 41\n")
+        provider = FakeProvider(
+            scripts=[
+                script(
+                    tool_call("t1", "write", path="src/app.py", content="value = 42\n"),
+                    done(),
+                ),
+                script(TextDelta(text="written"), done()),
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy()  # write defaults to ask
+        approved: list[bool] = []
+
+        def on_approval(event: ApprovalEvent) -> bool:
+            approved.append(True)
+            assert event.name == "write"
+            assert "+value = 42" in event.diff
+            return True
+
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=10,
+            on_approval=on_approval,
+        )
+        assert approved == [True]
+        assert (project / "src" / "app.py").read_text() == "value = 42\n"
+        assert result.reply == "written"
+
+    def test_ask_approval_reject_reports_to_model(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        (project / "src").mkdir(exist_ok=True)
+        (project / "src" / "app.py").write_text("value = 41\n")
+        provider = FakeProvider(
+            scripts=[
+                script(
+                    tool_call("t1", "write", path="src/app.py", content="value = 42\n"),
+                    done(),
+                ),
+                script(TextDelta(text="ok, not written"), done()),
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy()
+
+        def on_approval(event: ApprovalEvent) -> bool:
+            return False
+
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=10,
+            on_approval=on_approval,
+        )
+        # File must not be modified.
+        assert (project / "src" / "app.py").read_text() == "value = 41\n"
+        # Rejection is fed back to the model.
+        second = provider.requests[1]
+        tool_msg = second.messages[2]
+        assert "rejected by user" in tool_msg["content"]
+        assert result.reply == "ok, not written"
+
+    def test_deny_returns_error_without_running(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        provider = FakeProvider(
+            scripts=[
+                script(tool_call("t1", "write", path="x.txt", content="y"), done()),
+                script(TextDelta(text="fine"), done()),
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy(denied_tools=frozenset({"write"}))
+
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=10,
+        )
+        second = provider.requests[1]
+        tool_msg = second.messages[2]
+        assert "not allowed" in tool_msg["content"].lower()
+        assert result.reply == "fine"

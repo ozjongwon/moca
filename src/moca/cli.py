@@ -10,7 +10,12 @@ from rich.console import Console
 
 from moca import __version__, transcript
 from moca.config import Config, ConfigError, ModelProfile, load_config
-from moca.loop import LoopEvent, ToolCall, ToolResultEvent
+from moca.loop import (
+    ApprovalEvent,
+    LoopEvent,
+    ToolCall,
+    ToolResultEvent,
+)
 from moca.provider import ProviderStreamError, TextDelta
 from moca.session import Session, build_provider
 
@@ -27,13 +32,16 @@ console = Console()
 _QUIT_COMMANDS = {"/quit", "/exit", "/q"}
 
 
-def _repl(resume: bool = False, profile_name: str | None = None) -> None:
+def _repl(resume: bool = False, profile_name: str | None = None, one_shot: bool = False) -> None:
     """Interactive session: banner, streamed replies, /quit to exit.
 
     With ``--resume``, replay the latest transcript for this directory
     into a live session (UC8): messages, Active Profile, and history are
     derived from the transcript alone. ``--profile`` overrides the restored
     Active Profile.
+
+    ``--one-shot`` aborts with a non-zero exit when the Safety Policy asks
+    for Approval (nothing pauses unattended).
     """
     try:
         config = load_config(Path.cwd())
@@ -86,6 +94,7 @@ def _repl(resume: bool = False, profile_name: str | None = None) -> None:
         provider=provider,
         project_dir=project_dir,
         limits=config.limits,
+        safety=config.safety,
         history=history,
     )
     console.print(f"[bold]moca {__version__}[/bold] — {session.banner()}")
@@ -102,10 +111,13 @@ def _repl(resume: bool = False, profile_name: str | None = None) -> None:
             continue
         if user_text.strip() in _QUIT_COMMANDS:
             break
-        _stream_turn(session, user_text)
+        if not _stream_turn(session, user_text, one_shot=one_shot) and one_shot:
+            raise typer.Exit(1)
 
 
-def _stream_turn(session: Session, user_text: str) -> None:
+def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bool:
+    """Stream one turn; returns True if the turn completed, False if aborted."""
+
     def render(event: LoopEvent) -> None:
         if isinstance(event, ToolCall):
             console.print(f"[dim]tool: {event.name}({event.arguments})[/dim]")
@@ -114,13 +126,28 @@ def _stream_turn(session: Session, user_text: str) -> None:
         elif isinstance(event, TextDelta):
             console.print(event.text, end="")
 
+    def approve(event: ApprovalEvent) -> bool:
+        """Render the diff and ask the user to approve or reject."""
+        console.print()
+        console.print("[bold yellow]Approval needed[/bold yellow]")
+        console.print(f"[dim]tool: {event.name}[/dim]")
+        console.print(f"[dim]arguments: {event.arguments}[/dim]")
+        console.print("\n[bold]Unified diff:[/bold]")
+        console.print(event.diff or "(no changes)")
+        if one_shot:
+            console.print("\n[red]one-shot: auto-rejecting (would pause unattended)[/red]")
+            return False
+        answer = console.input("\n[bold cyan]approve? (y/N) [/bold cyan]")
+        return answer.strip().lower() in {"y", "yes"}
+
     console.print("[bold green]moca> [/bold green]", end="")
     try:
-        session.turn(user_text, on_event=render)
+        session.turn(user_text, on_event=render, on_approval=approve)
     except ProviderStreamError as exc:
         console.print(f"\n[red]provider error: {exc}[/red]")
-        return
+        return False
     console.print()
+    return True
 
 
 def _default_profile(config: Config) -> ModelProfile | None:
@@ -151,13 +178,20 @@ def _cli(
             help="Active Model Profile to use (overrides transcript restore on --resume).",
         ),
     ] = None,
+    one_shot: Annotated[
+        bool,
+        typer.Option(
+            "--one-shot",
+            help="Abort with non-zero exit when Approval is needed (no unattended pause).",
+        ),
+    ] = False,
 ) -> None:
     """Run moca. With no arguments this starts the interactive REPL."""
     if version:
         console.print(f"moca {__version__}")
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
-        _repl(resume=resume, profile_name=profile)
+        _repl(resume=resume, profile_name=profile, one_shot=one_shot)
 
 
 def main() -> None:

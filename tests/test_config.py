@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from moca.config import ConfigError, load_config, resolve_api_key
+from moca.provider import ToolCall
+from moca.safety import ToolContext
 
 
 def write(path: Path, content: str) -> None:
@@ -183,3 +185,82 @@ default_profile: broken
     )
     with pytest.raises(ConfigError):
         load_config(tmp_path / "project", home=tmp_path / "home")
+
+
+class TestSafetyConfig:
+    def test_default_safety_allows_read_only(self, tmp_path: Path) -> None:
+        write(
+            tmp_path / "home" / ".moca" / "config.yaml",
+            """
+profiles:
+  fast:
+    provider: openai-compatible
+    base_url: https://x.example/v1
+    model: m
+    api_key_env: FAST_API_KEY
+default_profile: fast
+
+""",
+        )
+        cfg = load_config(tmp_path / "project", home=tmp_path / "home")
+        assert (
+            cfg.safety.decide(
+                ToolCall(id="t1", name="read", arguments="{}"),
+                ToolContext(project_dir="."),
+            )
+            == "allow"
+        )
+
+    def test_safety_allow_deny_lists(self, tmp_path: Path) -> None:
+        write(
+            tmp_path / "home" / ".moca" / "config.yaml",
+            """
+profiles:
+  fast:
+    provider: openai-compatible
+    base_url: https://x.example/v1
+    model: m
+    api_key_env: FAST_API_KEY
+default_profile: fast
+safety:
+  allow: [read, write]
+  deny: [bash]
+
+""",
+        )
+        ctx = ToolContext(project_dir=".")
+        cfg = load_config(tmp_path / "project", home=tmp_path / "home")
+        assert cfg.safety.decide(ToolCall(id="t1", name="write", arguments="{}"), ctx) == "allow"
+        assert cfg.safety.decide(ToolCall(id="t1", name="bash", arguments="{}"), ctx) == "deny"
+
+    def test_safety_path_rules(self, tmp_path: Path) -> None:
+        write(
+            tmp_path / "home" / ".moca" / "config.yaml",
+            """
+profiles:
+  fast:
+    provider: openai-compatible
+    base_url: https://x.example/v1
+    model: m
+    api_key_env: FAST_API_KEY
+default_profile: fast
+safety:
+  path_rules:
+    write:
+      allow: [src/**]
+      deny: [secrets/*]
+
+""",
+        )
+        ctx = ToolContext(project_dir=".")
+        cfg = load_config(tmp_path / "project", home=tmp_path / "home")
+        allowed = cfg.safety.decide(
+            ToolCall(id="t1", name="write", arguments='{"path": "src/a.txt", "content": "x"}'),
+            ctx,
+        )
+        assert allowed == "allow"
+        denied = cfg.safety.decide(
+            ToolCall(id="t1", name="write", arguments='{"path": "secrets/k.txt", "content": "x"}'),
+            ctx,
+        )
+        assert denied == "deny"

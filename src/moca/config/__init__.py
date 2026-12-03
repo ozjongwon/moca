@@ -14,6 +14,8 @@ from typing import cast
 
 import yaml
 
+from moca.safety import DEFAULT_ALLOWED_TOOLS, SafetyPolicy
+
 
 class ConfigError(Exception):
     """Config files are malformed or internally inconsistent."""
@@ -45,6 +47,7 @@ class Config:
     default_profile: str | None
     fallback_chain: list[str]
     limits: Limits = field(default_factory=Limits)
+    safety: SafetyPolicy = field(default_factory=SafetyPolicy)
 
 
 def resolve_api_key(profile: ModelProfile) -> str | None:
@@ -84,6 +87,52 @@ def load_config(cwd: Path, home: Path | None = None) -> Config:
         default_profile=default_profile,
         fallback_chain=fallback_chain,
         limits=_build_limits(project, user),
+        safety=_build_safety(project, user),
+    )
+
+
+def _build_safety(project: dict[str, object], user: dict[str, object]) -> SafetyPolicy:
+    safety_raw = project.get("safety", user.get("safety", {}))
+    if not isinstance(safety_raw, dict):
+        raise ConfigError("safety must be a mapping")
+    safety = cast(dict[str, object], safety_raw)
+
+    allowed_raw = safety.get("allow")
+    if allowed_raw is None:
+        allowed_raw = list(DEFAULT_ALLOWED_TOOLS)
+    denied_raw = safety.get("deny")
+    if denied_raw is None:
+        denied_raw = []
+    path_rules_raw = safety.get("path_rules", {})
+
+    if not isinstance(allowed_raw, list):
+        raise ConfigError("safety.allow must be a list")
+    if not isinstance(denied_raw, list):
+        raise ConfigError("safety.deny must be a list")
+    if not isinstance(path_rules_raw, dict):
+        raise ConfigError("safety.path_rules must be a mapping")
+
+    allowed_tools = frozenset(str(t) for t in cast(list[object], allowed_raw))
+    denied_tools = frozenset(str(t) for t in cast(list[object], denied_raw))
+
+    path_rules: dict[str, dict[str, list[str]]] = {}
+    for tool_name, rules in cast(dict[str, object], path_rules_raw).items():
+        if not isinstance(rules, dict):
+            raise ConfigError(f"safety.path_rules['{tool_name}'] must be a mapping")
+        rules_mapping = cast(dict[str, object], rules)
+        allow = rules_mapping.get("allow", [])
+        deny = rules_mapping.get("deny", [])
+        if not isinstance(allow, list) or not isinstance(deny, list):
+            raise ConfigError(f"safety.path_rules['{tool_name}'] allow/deny must be lists")
+        path_rules[str(tool_name)] = {
+            "allow": [str(p) for p in cast(list[object], allow)],
+            "deny": [str(p) for p in cast(list[object], deny)],
+        }
+
+    return SafetyPolicy(
+        allowed_tools=allowed_tools,
+        denied_tools=denied_tools,
+        path_rules=path_rules,
     )
 
 
