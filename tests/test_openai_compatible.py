@@ -76,6 +76,7 @@ def test_posts_chat_completions_with_stream_and_auth_header() -> None:
     body: dict[str, Any] = captured["body"]
     assert body["model"] == "test-model"
     assert body["stream"] is True
+    assert body["stream_options"] == {"include_usage": True}
     assert body["messages"][0] == {"role": "system", "content": "You are moca."}
     assert body["messages"][1] == {"role": "user", "content": "hi"}
 

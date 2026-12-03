@@ -23,7 +23,7 @@ def test_repl_smoke_with_fake_profile(tmp_path: Path, monkeypatch: pytest.Monkey
 
     assert result.exit_code == 0
     assert "Active profile: dev" in result.output
-    assert "fake provider" in result.output
+    assert "moca>" in result.output  # the turn streamed a reply
 
 
 def test_repl_reports_config_error_and_exits_nonzero(

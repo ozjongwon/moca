@@ -72,7 +72,3 @@ class RateLimitError(ProviderError):
 
 class ServerError(ProviderError):
     """5xx — triggers Fallback Chain walk."""
-
-
-class UnknownProfileError(Exception):
-    """A profile name is not in the registry."""

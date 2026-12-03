@@ -104,7 +104,7 @@ class OpenAICompatibleProvider:
                     "content": msg.get("content") or "",
                 }
             else:
-                out = {"role": role, "content": msg.get("content")}
+                out = {"role": role, "content": msg.get("content") or ""}
             messages.append(out)
 
         if req.tools:
@@ -126,6 +126,8 @@ class OpenAICompatibleProvider:
             "model": req.model,
             "messages": messages,
             "stream": True,
+            # Most OpenAI-compatible endpoints only emit usage chunks with this.
+            "stream_options": {"include_usage": True},
         }
         if body_tools is not None:
             body["tools"] = body_tools

@@ -76,8 +76,26 @@ def test_startup_banner_shows_active_profile_and_skills_count(tmp_path: Path) ->
     project.mkdir()
     session = Session(profile=PROFILE, provider=FakeProvider(), project_dir=project)
     banner = session.banner()
-    assert "test" in banner
-    assert "0" in banner
+    assert "Active profile: test" in banner
+    assert "skills: 0" in banner
+
+
+def test_tool_call_events_reach_on_event(tmp_path: Path) -> None:
+    from moca.provider import ToolCall
+
+    session, _ = make_session(
+        tmp_path,
+        scripts=[
+            [
+                ToolCall(id="t1", name="read", arguments='{"path": "a.py"}'),
+                Done(stop_reason="tool_calls"),
+            ]
+        ],
+    )
+    seen: list[str] = []
+    reply = session.turn("read a.py", on_event=lambda ev: seen.append(type(ev).__name__))
+    assert "ToolCall" in seen
+    assert reply == ""  # no text; tool execution arrives in ticket #4
 
 
 def test_config_loads_through_the_real_seam(tmp_path: Path) -> None:

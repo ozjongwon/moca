@@ -125,6 +125,23 @@ def test_unknown_default_profile_raises(tmp_path: Path) -> None:
         load_config(tmp_path / "project", home=tmp_path / "home")
 
 
+def test_malformed_parameters_raise(tmp_path: Path) -> None:
+    write(
+        tmp_path / "home" / ".moca" / "config.yaml",
+        """
+profiles:
+  fast:
+    provider: openai-compatible
+    base_url: https://x.example/v1
+    model: m
+    parameters: [not, a, mapping]
+default_profile: fast
+""",
+    )
+    with pytest.raises(ConfigError):
+        load_config(tmp_path / "project", home=tmp_path / "home")
+
+
 def test_openai_compatible_profile_requires_base_url_and_model(tmp_path: Path) -> None:
     write(
         tmp_path / "home" / ".moca" / "config.yaml",

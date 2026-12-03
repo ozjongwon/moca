@@ -14,7 +14,6 @@ from moca.provider.types import (
     ServerError,
     TextDelta,
     ToolCall,
-    UnknownProfileError,
     Usage,
 )
 
@@ -32,6 +31,5 @@ __all__ = [
     "ServerError",
     "TextDelta",
     "ToolCall",
-    "UnknownProfileError",
     "Usage",
 ]

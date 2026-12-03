@@ -1,9 +1,9 @@
 """session: owns the Active Profile, Transcript and Skill Registry for a run.
 
 One Session = one continuous conversation in one project directory. v1 scope
-(ticket #3): resolve the Active Profile, stream turns through the Provider,
-carry Context Files in the system prompt. Transcripts and skills arrive in
-later slices.
+(ticket #3): resolve the Active Profile, build its Provider, stream turns,
+carry Context Files (collected at session start) in the system prompt.
+Transcripts, tools and skills arrive in later slices.
 """
 
 from __future__ import annotations
@@ -11,11 +11,49 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from moca.config import ModelProfile
+from moca.config import ModelProfile, resolve_api_key
 from moca.context import collect
-from moca.provider import Done, Provider, ProviderRequest, TextDelta
+from moca.provider import (
+    Done,
+    FakeProvider,
+    OpenAICompatibleProvider,
+    Provider,
+    ProviderEvent,
+    ProviderRequest,
+    TextDelta,
+)
 
 _BASE_SYSTEM_PROMPT = "You are moca, a lightweight skills-first coding agent."
+
+# The zero-network smoke profile: `provider: fake` in config.yaml.
+_FAKE_SCRIPT: list[ProviderEvent] = [
+    TextDelta(
+        text="moca is running with the fake provider "
+        "(no model configured — see ~/.moca/config.yaml)."
+    ),
+    Done(stop_reason="end_turn"),
+]
+
+
+def build_provider(profile: ModelProfile) -> tuple[Provider, list[str]]:
+    """The Provider for a Model Profile, plus warnings the CLI should render."""
+    if profile.provider == "fake":
+        return FakeProvider(scripts=[list(_FAKE_SCRIPT)]), []
+    warnings: list[str] = []
+    api_key = resolve_api_key(profile)
+    if api_key is None:
+        warnings.append(
+            f"no API key found for env var {profile.api_key_env!r}; "
+            "calls will fail with auth errors"
+        )
+    return (
+        OpenAICompatibleProvider(
+            base_url=profile.base_url or "",
+            api_key=api_key,
+            default_parameters=dict(profile.parameters),
+        ),
+        warnings,
+    )
 
 
 class Session:
@@ -31,39 +69,39 @@ class Session:
         self.profile = profile
         self.provider = provider
         self.project_dir = project_dir
-        self._system_prompt = system_prompt
+        # Context Files are read once, at session start (spec: "loaded into the
+        # system prompt at session start").
+        blocks = collect(project_dir)
+        self._system_prompt = (
+            system_prompt if not blocks else system_prompt + "\n\n" + "\n\n".join(blocks)
+        )
         self.history: list[dict[str, str]] = []
 
-    def turn(self, user_text: str, on_text: Callable[[str], None] | None = None) -> str:
+    def turn(self, user_text: str, on_event: Callable[[ProviderEvent], None] | None = None) -> str:
         """Run one Turn: send history, stream the reply, return the full text.
 
-        ``on_text`` receives each text delta as it arrives, so a caller can
-        render the reply while the Session still owns the loop and history.
+        ``on_event`` receives every event as it arrives, so a caller can render
+        the reply (and dimmed tool-call lines) while the Session owns the loop.
         """
         self.history.append({"role": "user", "content": user_text})
         request = ProviderRequest(
             model=self.profile.model or "",
-            system=self._build_system_prompt(),
+            system=self._system_prompt,
             messages=list(self.history),
         )
         reply_chunks: list[str] = []
         for event in self.provider.stream(request):
+            if on_event is not None:
+                on_event(event)
             if isinstance(event, TextDelta):
                 reply_chunks.append(event.text)
-                if on_text is not None:
-                    on_text(event.text)
             elif isinstance(event, Done):
                 break
-            # ToolCall handling arrives with the agent loop (ticket #4).
+            # ToolCall execution arrives with the agent loop (ticket #4);
+            # for now they are surfaced to the caller and not executed.
         reply = "".join(reply_chunks)
         self.history.append({"role": "assistant", "content": reply})
         return reply
-
-    def _build_system_prompt(self) -> str:
-        blocks = collect(self.project_dir)
-        if not blocks:
-            return self._system_prompt
-        return self._system_prompt + "\n\n" + "\n\n".join(blocks)
 
     def banner(self) -> str:
         """Startup line: Active Profile name and skills-discovered count."""

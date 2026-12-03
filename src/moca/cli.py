@@ -7,14 +7,9 @@ import typer
 from rich.console import Console
 
 from moca import __version__
-from moca.config import Config, ConfigError, ModelProfile, load_config, resolve_api_key
-from moca.provider import (
-    FakeProvider,
-    OpenAICompatibleProvider,
-    Provider,
-    ProviderStreamError,
-)
-from moca.session import Session
+from moca.config import Config, ConfigError, ModelProfile, load_config
+from moca.provider import ProviderEvent, TextDelta, ToolCall
+from moca.session import Session, build_provider
 
 app = typer.Typer(
     name="moca",
@@ -52,7 +47,7 @@ def _repl() -> None:
         console.print(f"[red]config error: {exc}[/red]")
         raise typer.Exit(1) from exc
 
-    profile = _resolve_default_profile(config)
+    profile = _default_profile(config)
     if profile is None:
         console.print(
             "[yellow]No Model Profiles configured.[/yellow] Add ~/.moca/config.yaml "
@@ -60,9 +55,11 @@ def _repl() -> None:
         )
         raise typer.Exit(1)
 
-    provider = _build_provider(profile)
+    provider, warnings = build_provider(profile)
     session = Session(profile=profile, provider=provider, project_dir=Path.cwd())
     console.print(f"[bold]moca {__version__}[/bold] — {session.banner()}")
+    for warning in warnings:
+        console.print(f"[yellow]warning: {warning}[/yellow]")
 
     while True:
         try:
@@ -78,47 +75,22 @@ def _repl() -> None:
 
 
 def _stream_turn(session: Session, user_text: str) -> None:
+    def render(event: ProviderEvent) -> None:
+        if isinstance(event, ToolCall):
+            console.print(f"[dim]tool: {event.name}({event.arguments})[/dim]")
+        elif isinstance(event, TextDelta):
+            console.print(event.text, end="")
+        # Done carries nothing to render.
+
     console.print("[bold green]moca> [/bold green]", end="")
-    try:
-        session.turn(user_text, on_text=lambda chunk: console.print(chunk, end=""))
-    except ProviderStreamError as exc:
-        console.print(f"\n[red]provider error: {exc}[/red]")
-        return
+    session.turn(user_text, on_event=render)
     console.print()
 
 
-def _resolve_default_profile(config: Config) -> ModelProfile | None:
+def _default_profile(config: Config) -> ModelProfile | None:
     if config.default_profile is None:
         return None
     return config.profiles[config.default_profile]
-
-
-def _build_provider(profile: ModelProfile) -> Provider:
-    if profile.provider == "fake":
-        from moca.provider import Done, TextDelta
-
-        return FakeProvider(
-            scripts=[
-                [
-                    TextDelta(
-                        text="moca is running with the fake provider "
-                        "(no model configured — see ~/.moca/config.yaml)."
-                    ),
-                    Done(stop_reason="end_turn"),
-                ]
-            ]
-        )
-    api_key = resolve_api_key(profile)
-    if profile.provider == "openai-compatible" and api_key is None:
-        console.print(
-            f"[yellow]Warning: no API key found for env var "
-            f"{profile.api_key_env!r}; calls will fail with auth errors.[/yellow]"
-        )
-    return OpenAICompatibleProvider(
-        base_url=profile.base_url or "",
-        api_key=api_key,
-        default_parameters=dict(profile.parameters),
-    )
 
 
 def main() -> None:

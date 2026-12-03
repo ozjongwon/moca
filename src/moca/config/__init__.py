@@ -107,9 +107,9 @@ def _build_profiles(raw: dict[str, object], source: str) -> dict[str, ModelProfi
         if provider == "openai-compatible" and (not base_url or not model):
             raise ConfigError(f"{source}: profile '{name}' needs base_url and model")
         parameters_raw = profile_raw.get("parameters", {})
-        parameters = (
-            cast(dict[str, object], parameters_raw) if isinstance(parameters_raw, dict) else {}
-        )
+        if not isinstance(parameters_raw, dict):
+            raise ConfigError(f"{source}: profile '{name}' parameters must be a mapping")
+        parameters = cast(dict[str, object], parameters_raw)
         profiles[name] = ModelProfile(
             name=name,
             provider=provider,
