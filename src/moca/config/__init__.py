@@ -132,4 +132,8 @@ def _load_env(path: Path) -> None:
         if line.startswith("export "):
             line = line[len("export ") :]
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip())
+        value = value.strip()
+        # dotenv convention: surrounding quotes are part of the syntax, not the value
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip(), value)
