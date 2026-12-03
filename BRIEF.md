@@ -71,7 +71,7 @@ User runs `/model <profile>`. The next Step uses the new Active Profile.
 - If the new model has a smaller context window, the harness warns before the next Step.
 
 ### UC8. Resume a Session
-`moca --resume` reopens the latest Session for this directory from its Transcript.
+`moca --resume` reopens the latest Session for this directory from its Transcript (Transcripts live under `~/.moca/sessions/`, keyed by project directory).
 - Active Profile at the end of the old Session is restored unless overridden.
 
 ### UC9. Run the engineering workflow end to end
@@ -87,7 +87,7 @@ User can print the Transcript of the current Session in readable form, including
 - OS: Debian Linux. Standard tools (git, bash, ripgrep, bubblewrap) are assumed present.
 - Providers: at least one OpenAI-compatible endpoint and one native Anthropic adapter in v1.
 - Skills: SKILL.md files with name and description frontmatter. Skill folders can contain reference files.
-- Config: a single human-editable `config.yaml`; API keys come from environment variables, never stored in config.
+- Config: a single human-editable `config.yaml`; all persistent state (config, .env, user skills, session Transcripts) lives under `~/.moca/`. API keys come from environment variables, never stored in config.
 - Language: **Python 3.13 on uv** (decided; supersedes the earlier TypeScript default).
 
 ## Success criteria

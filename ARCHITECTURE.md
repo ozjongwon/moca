@@ -22,7 +22,7 @@ cli  ->  session  ->  loop  ->  provider
 ```
 
 ### config
-Loads `config.yaml` (user-level `~/.config/moca/` then project-level `.moca/`, project wins). Resolves Model Profiles, the Fallback Chain, skill directories, Safety Policy and limits. Reads API keys from environment variables only.
+Loads `config.yaml` (user-level `~/.moca/` then project-level `.moca/`, project wins). Resolves Model Profiles, the Fallback Chain, skill directories, Safety Policy and limits. Reads API keys from environment variables only.
 
 Public interface: `load_config(cwd) -> Config`.
 
@@ -67,7 +67,7 @@ Public interface: `build_registry(dirs)`, `describe(registry)`, `load(registry, 
 Finds and reads Context Files (`AGENTS.md`, `CONTEXT.md`, the repo's `docs/agents/*.md`) and returns text to include in the system prompt.
 
 ### transcript
-Append-only JSONL file per Session under `.moca/sessions/`. Event types: `user`, `assistant`, `tool_call`, `tool_result`, `skill_load`, `model_switch`, `approval`, `guardrail`.
+Append-only JSONL file per Session under `~/.moca/sessions/` (user-level home, not project-local). Event types: `user`, `assistant`, `tool_call`, `tool_result`, `skill_load`, `model_switch`, `approval`, `guardrail`.
 
 Public interface: `append(event)`, `replay(file) -> messages + state`.
 
@@ -90,7 +90,7 @@ profiles:
 default_profile: careful
 fallback_chain: [fast, careful]        # tried in order on auth/429/5xx
 skills:
-  dirs: ["~/.config/moca/skills", ".moca/skills", "skills/"]   # vendored tree last
+  dirs: ["~/.moca/skills", ".moca/skills", "skills/"]   # vendored tree last
 limits: { max_steps: 100, bash_timeout_s: 120, tool_output_chars: 20000,
           failure_warn: 3, failure_stop: 6, context_warn_pct: 80 }
 safety:
@@ -125,7 +125,13 @@ src/moca/
   __main__.py
 tests/
 skills/               # vendored Matt Pocock skills (40) + VENDORED-NOTICE.md
-.moca/                # project-level config, skills, sessions (gitignored: sessions)
+.moca/                # project-level config, skills (gitignored: sessions if present)
+# user-level home (all of moca's state lives here, survives across projects):
+#   ~/.moca/config.yaml      profiles, fallback_chain, skills.dirs, safety, limits
+#   ~/.moca/.env             API keys (chmod 600, env-var names referenced in config)
+#   ~/.moca/skills/          user-level skills
+#   ~/.moca/sessions/        ALL session Transcripts (JSONL), for every project
+
 CONTEXT.md  BRIEF.md  ARCHITECTURE.md  AGENTS.md  GLOSSARY.md  docs/adr/
 ```
 

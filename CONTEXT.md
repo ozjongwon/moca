@@ -14,6 +14,10 @@ _Avoid:_ bot, assistant.
 The code in this repo: the loop, tools, skill runtime, provider layer and safety. Everything except the model itself and the skills' content.
 _Avoid:_ framework, runtime (when meaning the whole thing).
 
+**Moca Home**
+The user-level directory `~/.moca/` holding all persistent state: config.yaml, .env (API keys), user-level Skills, and every Session's Transcript.
+_Avoid:_ config dir, dotfolder.
+
 **Session**
 One continuous working conversation in one project directory, with its own Transcript. Can be resumed.
 _Avoid:_ chat, thread.
@@ -25,7 +29,7 @@ One user message and everything the agent does until it hands control back to th
 One model call plus the Tool Calls it requested and their results. A Turn contains one or more Steps.
 
 **Transcript**
-The append-only JSONL record of a Session: messages, Tool Calls, results, model switches. The source of truth for resuming.
+The append-only JSONL record of a Session: messages, Tool Calls, results, model switches. Stored under `~/.moca/sessions/` for every project. The source of truth for resuming.
 
 **Guardrail**
 A harness rule that corrects or stops a runaway Session: the Step cap, the failure-loop warn/hard-stop, and the context-budget warning. Configured under `limits`.
