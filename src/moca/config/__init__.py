@@ -1,1 +1,133 @@
-"""config: load_config(cwd) — user-level then project-level config.yaml, project wins."""
+"""config: load_config(cwd) — user-level then project-level config.yaml, project wins.
+
+Reads API keys only from environment variables named by ``api_key_env``; the
+user-level ``~/.moca/.env`` seeds those variables without ever overriding the
+real environment.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import cast
+
+import yaml
+
+
+class ConfigError(Exception):
+    """Config files are malformed or internally inconsistent."""
+
+
+@dataclass(frozen=True)
+class ModelProfile:
+    """A named Model Profile: provider adapter + model id + where its key lives."""
+
+    name: str
+    provider: str
+    base_url: str | None = None
+    model: str | None = None
+    api_key_env: str | None = None
+    parameters: dict[str, object] = field(default_factory=dict[str, object])
+
+
+@dataclass(frozen=True)
+class Config:
+    profiles: dict[str, ModelProfile]
+    default_profile: str | None
+    fallback_chain: list[str]
+
+
+def resolve_api_key(profile: ModelProfile) -> str | None:
+    """The API key for a profile, from the env var its ``api_key_env`` names."""
+    if profile.api_key_env is None:
+        return None
+    return os.environ.get(profile.api_key_env)
+
+
+def load_config(cwd: Path, home: Path | None = None) -> Config:
+    """Load user-level then project-level config; the project level wins."""
+    home = home if home is not None else Path.home()
+    _load_env(home / ".moca" / ".env")
+
+    user = _read_yaml(home / ".moca" / "config.yaml", "user config.yaml")
+    project = _read_yaml(cwd / ".moca" / "config.yaml", ".moca/config.yaml")
+
+    profiles = _build_profiles(user, "user config.yaml")
+    profiles.update(_build_profiles(project, ".moca/config.yaml"))
+
+    default_raw = project.get("default_profile", user.get("default_profile"))
+    default_profile = str(default_raw) if default_raw is not None else None
+    if default_profile is not None and default_profile not in profiles:
+        raise ConfigError(f"default_profile '{default_profile}' is not a known profile")
+
+    chain_raw = project.get("fallback_chain", user.get("fallback_chain", []))
+    if not isinstance(chain_raw, list):
+        raise ConfigError("fallback_chain must be a list")
+    entries = cast(list[object], chain_raw)
+    fallback_chain = [str(entry) for entry in entries]
+    unknown = [name for name in fallback_chain if name not in profiles]
+    if unknown:
+        raise ConfigError(f"fallback_chain references unknown profiles: {unknown}")
+
+    return Config(profiles=profiles, default_profile=default_profile, fallback_chain=fallback_chain)
+
+
+def _read_yaml(path: Path, source: str) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{source}: malformed YAML ({exc})") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"{source}: top level must be a mapping")
+    # YAML is untyped at the boundary; downstream code validates field by field.
+    return cast(dict[str, object], loaded)
+
+
+def _build_profiles(raw: dict[str, object], source: str) -> dict[str, ModelProfile]:
+    profiles_raw = raw.get("profiles", {})
+    if not isinstance(profiles_raw, dict):
+        raise ConfigError(f"{source}: 'profiles' must be a mapping")
+    profiles_mapping = cast(dict[str, object], profiles_raw)
+
+    profiles: dict[str, ModelProfile] = {}
+    for name, value in profiles_mapping.items():
+        if not isinstance(value, dict):
+            raise ConfigError(f"{source}: profile '{name}' must be a mapping")
+        profile_raw = cast(dict[str, object], value)
+
+        provider = str(profile_raw.get("provider", "openai-compatible"))
+        base_url = profile_raw.get("base_url")
+        model = profile_raw.get("model")
+        api_key_env = profile_raw.get("api_key_env")
+        if provider == "openai-compatible" and (not base_url or not model):
+            raise ConfigError(f"{source}: profile '{name}' needs base_url and model")
+        parameters_raw = profile_raw.get("parameters", {})
+        parameters = (
+            cast(dict[str, object], parameters_raw) if isinstance(parameters_raw, dict) else {}
+        )
+        profiles[name] = ModelProfile(
+            name=name,
+            provider=provider,
+            base_url=str(base_url) if base_url else None,
+            model=str(model) if model else None,
+            api_key_env=str(api_key_env) if api_key_env else None,
+            parameters=parameters,
+        )
+    return profiles
+
+
+def _load_env(path: Path) -> None:
+    """Seed os.environ from a .env file; existing environment variables win."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip())
