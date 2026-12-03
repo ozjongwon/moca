@@ -53,7 +53,7 @@ class ToolResultEvent:
     is_error: bool
 
 
-LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent
+LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent | TextDelta
 
 
 @dataclass
@@ -154,6 +154,7 @@ def run_turn(
                 if isinstance(event, TextDelta):
                     reply_chunks.append(event.text)
                     step_text.append(event.text)
+                    emit(event)  # stream text deltas to the caller (e.g. CLI)
                 elif isinstance(event, ToolCall):
                     pending_calls.append(event)
                 else:  # Done — the only remaining ProviderEvent variant
