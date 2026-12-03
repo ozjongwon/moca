@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moca"
+version = "0.1.0"
+description = "Lightweight, skills-first coding agent for Debian Linux."
+requires-python = ">=3.13"
+dependencies = [
+  "httpx>=0.28",
+  "pyyaml>=6.0.3",
+  "rich>=14.0",
+  "typer>=0.16",
+]
+
+[project.scripts]
+moca = "moca.cli:main"
+
+[dependency-groups]
+dev = [
+  "pre-commit>=4.0",
+  "pyright[nodejs]==1.1.414",
+  "pytest==9.2.0",
+  "ruff==0.17.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
