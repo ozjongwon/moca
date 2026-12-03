@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -84,14 +84,19 @@ class OpenAICompatibleProvider:
             out: dict[str, Any]
             role = msg["role"]
             if role == "assistant" and msg.get("tool_calls"):
-                tool_calls = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": tc.arguments},
-                    }
-                    for tc in msg["tool_calls"]
-                ]
+                tool_calls: list[dict[str, Any]] = []
+                for raw_tc in msg["tool_calls"]:
+                    tc = cast(dict[str, Any], raw_tc)
+                    tool_calls.append(
+                        {
+                            "id": tc.get("id", ""),
+                            "type": "function",
+                            "function": {
+                                "name": tc.get("name", ""),
+                                "arguments": tc.get("arguments", "{}"),
+                            },
+                        }
+                    )
                 out = {
                     "role": "assistant",
                     "content": msg.get("content") or None,
