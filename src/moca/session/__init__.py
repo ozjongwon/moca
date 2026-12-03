@@ -41,7 +41,7 @@ def build_provider(profile: ModelProfile) -> tuple[Provider, list[str]]:
         return FakeProvider(scripts=[list(_FAKE_SCRIPT)]), []
     warnings: list[str] = []
     api_key = resolve_api_key(profile)
-    if api_key is None:
+    if not api_key:  # None or empty string both count as missing
         warnings.append(
             f"no API key found for env var {profile.api_key_env!r}; "
             "calls will fail with auth errors"

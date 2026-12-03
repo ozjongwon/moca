@@ -8,7 +8,7 @@ from rich.console import Console
 
 from moca import __version__
 from moca.config import Config, ConfigError, ModelProfile, load_config
-from moca.provider import ProviderEvent, TextDelta, ToolCall
+from moca.provider import ProviderEvent, ProviderStreamError, TextDelta, ToolCall
 from moca.session import Session, build_provider
 
 app = typer.Typer(
@@ -83,7 +83,11 @@ def _stream_turn(session: Session, user_text: str) -> None:
         # Done carries nothing to render.
 
     console.print("[bold green]moca> [/bold green]", end="")
-    session.turn(user_text, on_event=render)
+    try:
+        session.turn(user_text, on_event=render)
+    except ProviderStreamError as exc:
+        console.print(f"\n[red]provider error: {exc}[/red]")
+        return
     console.print()
 
 
