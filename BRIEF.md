@@ -16,6 +16,7 @@ I want a coding agent I fully understand and control. Existing agents are large,
 
 ## Non-goals (v1)
 
+- No native Anthropic (or other non-OpenAI-compatible) adapter; OpenAI-compatible endpoints only.
 - No GUI or web UI; terminal only.
 - No messaging gateways (Slack, Telegram, etc.).
 - No subagents or parallel agents.
@@ -85,7 +86,7 @@ User can print the Transcript of the current Session in readable form, including
 ## Constraints
 
 - OS: Debian Linux. Standard tools (git, bash, ripgrep, bubblewrap) are assumed present.
-- Providers: at least one OpenAI-compatible endpoint and one native Anthropic adapter in v1.
+- Providers: OpenAI-compatible endpoints only in v1 (no native Anthropic adapter); at least two Provider configurations reachable for /model switching and the Fallback Chain.
 - Skills: SKILL.md files with name and description frontmatter. Skill folders can contain reference files.
 - Config: a single human-editable `config.yaml`; all persistent state (config, .env, user skills, session Transcripts) lives under `~/.moca/`. API keys come from environment variables, never stored in config.
 - Language: **Python 3.13 on uv** (decided; supersedes the earlier TypeScript default).

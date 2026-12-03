@@ -35,7 +35,7 @@ class Provider(Protocol):
         """ProviderEvent: text delta | tool call | usage | done"""
 ```
 
-Adapters: `openai-compatible` (covers OpenRouter, Ollama, Nous Portal, many others) and `anthropic`. Adapters translate messages and tool schemas to and from a single internal format. Adding a Provider means adding one adapter file. `FakeProvider` implements the same interface with scripted responses and is the test seam (ADR-0001).
+Adapters: `openai-compatible` (covers OpenRouter, Ollama, DeepSeek, Z.ai, NVIDIA, Gemini's compat endpoint, many others) is the only real adapter in v1 — no Anthropic adapter. Adapters translate messages and tool schemas to and from a single internal format. Adding a Provider means adding one adapter file. `FakeProvider` implements the same interface with scripted responses and is the test seam (ADR-0001).
 
 Failover: on auth error, rate limit or server error from the Active Profile, the loop walks the Fallback Chain in order; the first reachable profile becomes the Active Profile and the switch is recorded in the Transcript.
 
@@ -144,7 +144,7 @@ CONTEXT.md  BRIEF.md  ARCHITECTURE.md  AGENTS.md  GLOSSARY.md  docs/adr/
 5. `bash` through the Sandbox (UC4).
 6. Skill discovery, `/name` invocation (UC5).
 7. `skill` Tool and prompt descriptions for Model-invoked Skills (UC6).
-8. Second Provider adapter and `/model` switching (UC7).
+8. `/model` switching between OpenAI-compatible profiles (UC7).
 9. Fallback Chain failover between profiles.
 10. `/transcript` viewer (UC10).
 11. Run Matt Pocock's engineering flow end to end on a sample repo (UC9), fix gaps.
