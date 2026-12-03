@@ -32,10 +32,19 @@ class ModelProfile:
 
 
 @dataclass(frozen=True)
+class Limits:
+    """Guardrail configuration (CONTEXT.md: configured under ``limits``)."""
+
+    max_steps: int = 100
+    tool_output_chars: int = 20_000
+
+
+@dataclass(frozen=True)
 class Config:
     profiles: dict[str, ModelProfile]
     default_profile: str | None
     fallback_chain: list[str]
+    limits: Limits = field(default_factory=Limits)
 
 
 def resolve_api_key(profile: ModelProfile) -> str | None:
@@ -70,7 +79,33 @@ def load_config(cwd: Path, home: Path | None = None) -> Config:
     if unknown:
         raise ConfigError(f"fallback_chain references unknown profiles: {unknown}")
 
-    return Config(profiles=profiles, default_profile=default_profile, fallback_chain=fallback_chain)
+    return Config(
+        profiles=profiles,
+        default_profile=default_profile,
+        fallback_chain=fallback_chain,
+        limits=_build_limits(project, user),
+    )
+
+
+def _build_limits(project: dict[str, object], user: dict[str, object]) -> Limits:
+    limits_raw = project.get("limits", user.get("limits", {}))
+    if not isinstance(limits_raw, dict):
+        raise ConfigError("limits must be a mapping")
+    limits = cast(dict[str, object], limits_raw)
+    max_steps_raw = limits.get("max_steps", 100)
+    tool_output_chars_raw = limits.get("tool_output_chars", 20_000)
+    try:
+        max_steps = int(max_steps_raw)  # type: ignore[arg-type]
+        tool_output_chars = int(tool_output_chars_raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"limits: max_steps and tool_output_chars must be integers ({exc})"
+        ) from exc
+    if max_steps < 1:
+        raise ConfigError("limits: max_steps must be at least 1")
+    if tool_output_chars < 1:
+        raise ConfigError("limits: tool_output_chars must be at least 1")
+    return Limits(max_steps=max_steps, tool_output_chars=tool_output_chars)
 
 
 def _read_yaml(path: Path, source: str) -> dict[str, object]:

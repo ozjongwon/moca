@@ -11,17 +11,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from moca.config import ModelProfile, resolve_api_key
+from moca.config import Limits, ModelProfile, resolve_api_key
 from moca.context import collect
+from moca.loop import LoopEvent, StepFailure, run_turn
 from moca.provider import (
     Done,
     FakeProvider,
     OpenAICompatibleProvider,
     Provider,
     ProviderEvent,
-    ProviderRequest,
     TextDelta,
 )
+from moca.safety import SafetyPolicy
+from moca.tools import create_default_tools
 
 _BASE_SYSTEM_PROMPT = "You are moca, a lightweight skills-first coding agent."
 
@@ -65,10 +67,12 @@ class Session:
         provider: Provider,
         project_dir: Path,
         system_prompt: str = _BASE_SYSTEM_PROMPT,
+        limits: Limits | None = None,
     ) -> None:
         self.profile = profile
         self.provider = provider
         self.project_dir = project_dir
+        self.limits = limits if limits is not None else Limits()
         # Context Files are read once, at session start (spec: "loaded into the
         # system prompt at session start").
         blocks = collect(project_dir)
@@ -76,30 +80,38 @@ class Session:
             system_prompt if not blocks else system_prompt + "\n\n" + "\n\n".join(blocks)
         )
         self.history: list[dict[str, str]] = []
+        self.tools = create_default_tools(
+            project_dir=project_dir, tool_output_chars=self.limits.tool_output_chars
+        )
+        self.safety = SafetyPolicy()
 
-    def turn(self, user_text: str, on_event: Callable[[ProviderEvent], None] | None = None) -> str:
-        """Run one Turn: send history, stream the reply, return the full text.
+    def turn(self, user_text: str, on_event: Callable[[LoopEvent], None] | None = None) -> str:
+        """Run one Turn: agent loop with tool execution, then stream the reply.
 
-        ``on_event`` receives every event as it arrives, so a caller can render
-        the reply (and dimmed tool-call lines) while the Session owns the loop.
+        ``on_event`` receives loop events (text deltas and per-step/tool
+        markers). Tool execution is handled inside the loop and its results are
+        fed back to the model for further steps until the model stops or the
+        step cap hits (ticket #4).
         """
         self.history.append({"role": "user", "content": user_text})
-        request = ProviderRequest(
-            model=self.profile.model or "",
-            system=self._system_prompt,
-            messages=list(self.history),
-        )
-        reply_chunks: list[str] = []
-        for event in self.provider.stream(request):
-            if on_event is not None:
-                on_event(event)
-            if isinstance(event, TextDelta):
-                reply_chunks.append(event.text)
-            elif isinstance(event, Done):
-                break
-            # ToolCall execution arrives with the agent loop (ticket #4);
-            # for now they are surfaced to the caller and not executed.
-        reply = "".join(reply_chunks)
+        try:
+            result = run_turn(
+                user_text=user_text,
+                system=self._system_prompt,
+                history=[dict(m) for m in self.history[:-1]],
+                provider=self.provider,
+                model=self.profile.model or "",
+                tools=self.tools,
+                safety=self.safety,
+                max_steps=self.limits.max_steps,
+                on_event=on_event,
+                project_dir=self.project_dir,
+            )
+        except StepFailure as exc:
+            # Keep the cli boundary stable: provider stream errors surface as
+            # ProviderStreamError (ticket #3 contract preserved).
+            raise exc.error from exc
+        reply = result.reply
         self.history.append({"role": "assistant", "content": reply})
         return reply
 

@@ -89,13 +89,18 @@ def test_tool_call_events_reach_on_event(tmp_path: Path) -> None:
             [
                 ToolCall(id="t1", name="read", arguments='{"path": "a.py"}'),
                 Done(stop_reason="tool_calls"),
-            ]
+            ],
+            [Done(stop_reason="end_turn")],
         ],
     )
     seen: list[str] = []
     reply = session.turn("read a.py", on_event=lambda ev: seen.append(type(ev).__name__))
-    assert "ToolCall" in seen
-    assert reply == ""  # no text; tool execution arrives in ticket #4
+    # ticket #4: the loop dispatches the read-only tool and reports its result.
+    assert "StepStart" in seen
+    assert "ToolStart" in seen
+    assert "ToolResultEvent" in seen
+    assert "StepEnd" in seen
+    assert reply == ""  # no assistant text; the tool result feeds a further step
 
 
 def test_config_loads_through_the_real_seam(tmp_path: Path) -> None:

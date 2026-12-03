@@ -1,1 +1,182 @@
-"""loop: runs one Turn — provider calls, tool execution, guardrails."""
+"""loop: runs one Turn — provider calls, tool execution, guardrails.
+
+One Turn = user message -> Steps until the model stops or the Step cap hits.
+A Step = one model call plus the Tool Calls it requested and their results.
+Read-only calls run without Approval (Safety Policy decides allow).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+from moca.provider import (
+    Provider,
+    ProviderRequest,
+    ProviderStreamError,
+    TextDelta,
+    ToolCall,
+)
+from moca.safety import ALLOW
+from moca.tools import ToolContext, ToolRegistry
+
+StepCapMessage = (
+    "[moca] reached the step limit ({max_steps} steps) for this turn — "
+    "stopping here. Ask me to continue if you want more."
+)
+
+
+@dataclass(frozen=True)
+class StepStart:
+    step: int
+
+
+@dataclass(frozen=True)
+class StepEnd:
+    step: int
+
+
+@dataclass(frozen=True)
+class ToolStart:
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ToolResultEvent:
+    name: str
+    result: str
+    is_error: bool
+
+
+LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent
+
+
+@dataclass
+class TurnResult:
+    reply: str
+    steps: int
+    stopped_at_cap: bool = False
+
+
+@dataclass
+class StepFailure(Exception):
+    """A provider error mid-step; carries what was accumulated so far."""
+
+    error: ProviderStreamError
+    reply_chunks: list[str] = field(default_factory=list[str])
+    tool_messages: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+
+
+def _assistant_message(content: str, tool_calls: Sequence[ToolCall]) -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": content}
+    if tool_calls:
+        msg["tool_calls"] = [
+            {"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls
+        ]
+    return msg
+
+
+def _tool_message(call_id: str, content: str) -> dict[str, Any]:
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+def _parse_arguments(raw: str) -> dict[str, Any]:
+    try:
+        parsed: Any = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return {}
+    return cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {}
+
+
+def run_turn(
+    user_text: str,
+    system: str,
+    history: Sequence[Mapping[str, Any]],
+    provider: Provider,
+    model: str,
+    tools: ToolRegistry,
+    safety: Any,
+    max_steps: int = 100,
+    on_event: Callable[[LoopEvent], None] | None = None,
+    project_dir: Path | None = None,
+) -> TurnResult:
+    """Run one Turn to completion. Returns the reply text and step count.
+
+    Raises StepFailure when the provider stream breaks mid-turn; the caller
+    (Session) decides what to persist.
+    """
+
+    def _noop(event: LoopEvent) -> None:
+        return None
+
+    emit = on_event or _noop
+    messages: list[dict[str, Any]] = [
+        *(dict(m) for m in history),
+        {"role": "user", "content": user_text},
+    ]
+    reply_chunks: list[str] = []
+    steps = 0
+    stopped_at_cap = False
+    tool_ctx = ToolContext(project_dir=project_dir or Path("."))
+
+    while True:
+        if steps >= max_steps:
+            stopped_at_cap = True
+            cap_note = StepCapMessage.format(max_steps=max_steps)
+            reply_chunks.append(cap_note)
+            steps += 1
+            emit(StepStart(step=steps))
+            emit(StepEnd(step=steps))
+            break
+        steps += 1
+        emit(StepStart(step=steps))
+
+        request = ProviderRequest(
+            model=model,
+            system=system,
+            messages=list(messages),
+            tools=tools.specs(),
+        )
+        # Model call — may raise ProviderStreamError (propagates as StepFailure
+        # via the except below).
+        pending_calls: list[ToolCall] = []
+        step_text: list[str] = []
+        try:
+            for event in provider.stream(request):
+                if isinstance(event, TextDelta):
+                    reply_chunks.append(event.text)
+                    step_text.append(event.text)
+                elif isinstance(event, ToolCall):
+                    pending_calls.append(event)
+                else:  # Done — the only remaining ProviderEvent variant
+                    break
+        except ProviderStreamError as exc:
+            raise StepFailure(error=exc, reply_chunks=reply_chunks) from exc
+
+        messages.append(_assistant_message("".join(step_text), pending_calls))
+        if not pending_calls:
+            emit(StepEnd(step=steps))
+            break
+
+        # Tool Calls: consult the Safety Policy, then execute or refuse.
+        for call in pending_calls:
+            decision = safety.decide(call, tool_ctx)
+            emit(ToolStart(name=call.name, arguments=call.arguments))
+            if decision != ALLOW:
+                # ask and deny both refuse in this slice: no prompter wired yet.
+                result_text = f"error: tool '{call.name}' is not allowed by the Safety Policy"
+                is_error = True
+            else:
+                args = _parse_arguments(call.arguments)
+                result_text = tools.dispatch(call.name, args, tool_ctx)
+                is_error = result_text.startswith("error: ")
+            emit(ToolResultEvent(name=call.name, result=result_text, is_error=is_error))
+            messages.append(_tool_message(call.id, result_text))
+
+        emit(StepEnd(step=steps))
+
+    return TurnResult(reply="".join(reply_chunks), steps=steps, stopped_at_cap=stopped_at_cap)

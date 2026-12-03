@@ -8,7 +8,8 @@ from rich.console import Console
 
 from moca import __version__
 from moca.config import Config, ConfigError, ModelProfile, load_config
-from moca.provider import ProviderEvent, ProviderStreamError, TextDelta, ToolCall
+from moca.loop import LoopEvent, ToolCall, ToolResultEvent
+from moca.provider import ProviderStreamError, TextDelta
 from moca.session import Session, build_provider
 
 app = typer.Typer(
@@ -56,7 +57,12 @@ def _repl() -> None:
         raise typer.Exit(1)
 
     provider, warnings = build_provider(profile)
-    session = Session(profile=profile, provider=provider, project_dir=Path.cwd())
+    session = Session(
+        profile=profile,
+        provider=provider,
+        project_dir=Path.cwd(),
+        limits=config.limits,
+    )
     console.print(f"[bold]moca {__version__}[/bold] — {session.banner()}")
     for warning in warnings:
         console.print(f"[yellow]warning: {warning}[/yellow]")
@@ -75,12 +81,13 @@ def _repl() -> None:
 
 
 def _stream_turn(session: Session, user_text: str) -> None:
-    def render(event: ProviderEvent) -> None:
+    def render(event: LoopEvent) -> None:
         if isinstance(event, ToolCall):
             console.print(f"[dim]tool: {event.name}({event.arguments})[/dim]")
+        elif isinstance(event, ToolResultEvent):
+            console.print(f"[dim]tool result: {event.name}[/dim]")
         elif isinstance(event, TextDelta):
             console.print(event.text, end="")
-        # Done carries nothing to render.
 
     console.print("[bold green]moca> [/bold green]", end="")
     try:
