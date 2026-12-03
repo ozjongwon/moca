@@ -85,8 +85,8 @@ Terminal I/O only: read input, render streaming output, show diffs, prompt for A
 `config.yaml` (shape):
 ```yaml
 profiles:
-  fast:    { provider: openai-compatible, base_url: "https://...", model: "...", api_key_env: FAST_KEY }
-  careful: { provider: anthropic, model: "...", api_key_env: ANTHROPIC_API_KEY }
+  fast:    { provider: openai-compatible, base_url: "https://api.z.ai/api/paas/v4", model: "glm-5.3-flash", api_key_env: ZAI_API_KEY }
+  careful: { provider: openai-compatible, base_url: "https://api.deepseek.com/v1", model: "deepseek-chat", api_key_env: DEEPSEEK_API_KEY }
 default_profile: careful
 fallback_chain: [fast, careful]        # tried in order on auth/429/5xx
 skills:
