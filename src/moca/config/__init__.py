@@ -129,5 +129,7 @@ def _load_env(path: Path) -> None:
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        if line.startswith("export "):
+            line = line[len("export ") :]
         key, _, value = line.partition("=")
         os.environ.setdefault(key.strip(), value.strip())

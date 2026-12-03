@@ -116,6 +116,20 @@ def test_dotenv_loaded_but_never_overrides_real_env(
     assert os.environ["OTHER_VAR"] == "other"
 
 
+def test_dotenv_understands_export_prefixed_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    write(home / ".moca" / "config.yaml", USER_CFG)
+    write(
+        home / ".moca" / ".env",
+        "export FAST_API_KEY=from-export-line\n",
+    )
+    monkeypatch.delenv("FAST_API_KEY", raising=False)
+    load_config(tmp_path / "project", home=home)
+    assert os.environ["FAST_API_KEY"] == "from-export-line"
+
+
 def test_unknown_default_profile_raises(tmp_path: Path) -> None:
     write(
         tmp_path / "home" / ".moca" / "config.yaml",
