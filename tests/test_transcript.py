@@ -114,11 +114,12 @@ def test_session_turn_appends_transcript_events(tmp_path: Path) -> None:
     raw = path.read_text(encoding="utf-8")
     lines = [json.loads(line) for line in raw.splitlines() if line.strip()]
     types = [event["type"] for event in lines]
-    assert types == ["user", "assistant"]
-    assert lines[0]["data"]["content"] == "hello"
-    assert lines[1]["data"]["content"] == "hi!"
-    assert lines[1]["step"] == 1
-    assert lines[1]["data"]["usage"] == [{"input_tokens": 0, "output_tokens": 0}]
+    assert types == ["model_switch", "user", "assistant"]
+    assert lines[0]["data"]["profile"] == "test"
+    assert lines[1]["data"]["content"] == "hello"
+    assert lines[2]["data"]["content"] == "hi!"
+    assert lines[2]["step"] == 1
+    assert lines[2]["data"]["usage"] == [{"step": 1, "input_tokens": 0, "output_tokens": 0}]
 
 
 def test_session_turn_records_tool_call_and_result(tmp_path: Path) -> None:
@@ -142,10 +143,32 @@ def test_session_turn_records_tool_call_and_result(tmp_path: Path) -> None:
         json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
     types = [event["type"] for event in events]
-    assert types == ["user", "tool_call", "tool_result", "assistant"]
-    assert events[1]["data"]["name"] == "read"
+    assert types == ["model_switch", "user", "tool_call", "tool_result", "assistant"]
+    assert events[0]["data"]["profile"] == "test"
     assert events[2]["data"]["name"] == "read"
-    assert events[2]["data"]["result"] == "error: no such file: a.py"
+    assert events[3]["data"]["name"] == "read"
+    assert events[3]["data"]["result"] == "error: no such file: a.py"
+
+
+def test_session_resume_restores_active_profile(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+
+    provider = FakeProvider(
+        scripts=[
+            [TextDelta(text="first reply"), Done(stop_reason="end_turn")],
+        ]
+    )
+    session1 = Session(profile=PROFILE, provider=provider, project_dir=project)
+    session1.turn("one")
+
+    messages, state = transcript.replay(transcript.session_path(project))
+    assert state["active_profile"] == "test"
+    assert state["model_switches"] == [{"profile": "test"}]
+    assert messages == [
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "first reply"},
+    ]
 
 
 def test_session_resume_derives_history_from_transcript(tmp_path: Path) -> None:
@@ -206,5 +229,9 @@ def test_transcript_records_per_step_token_usage(tmp_path: Path) -> None:
         if line.strip()
     ]
     assistant_events = [e for e in events if e["type"] == "assistant"]
-    assert assistant_events[0]["data"]["usage"] == [{"input_tokens": 3, "output_tokens": 4}]
-    assert assistant_events[1]["data"]["usage"] == [{"input_tokens": 5, "output_tokens": 6}]
+    assert assistant_events[0]["data"]["usage"] == [
+        {"step": 1, "input_tokens": 3, "output_tokens": 4}
+    ]
+    assert assistant_events[1]["data"]["usage"] == [
+        {"step": 1, "input_tokens": 5, "output_tokens": 6}
+    ]

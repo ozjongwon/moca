@@ -27,12 +27,13 @@ console = Console()
 _QUIT_COMMANDS = {"/quit", "/exit", "/q"}
 
 
-def _repl(resume: bool = False) -> None:
+def _repl(resume: bool = False, profile_name: str | None = None) -> None:
     """Interactive session: banner, streamed replies, /quit to exit.
 
     With ``--resume``, replay the latest transcript for this directory
     into a live session (UC8): messages, Active Profile, and history are
-    derived from the transcript alone.
+    derived from the transcript alone. ``--profile`` overrides the restored
+    Active Profile.
     """
     try:
         config = load_config(Path.cwd())
@@ -58,6 +59,17 @@ def _repl(resume: bool = False) -> None:
             console.print(
                 "[yellow]no Active Profile in transcript — using default profile[/yellow]"
             )
+
+    # --profile overrides the restored/default Active Profile (spec: "unless
+    # overridden").
+    if profile_name is not None:
+        if profile_name not in config.profiles:
+            console.print(
+                f"[red]unknown profile '{profile_name}'.[/red] Known profiles: "
+                f"{', '.join(sorted(config.profiles)) or 'none'}"
+            )
+            raise typer.Exit(1)
+        profile = config.profiles[profile_name]
 
     if profile is None:
         profile = _default_profile(config)
@@ -131,13 +143,21 @@ def _cli(
             help="Reopen the latest transcript for this directory and continue.",
         ),
     ] = False,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            "-p",
+            help="Active Model Profile to use (overrides transcript restore on --resume).",
+        ),
+    ] = None,
 ) -> None:
     """Run moca. With no arguments this starts the interactive REPL."""
     if version:
         console.print(f"moca {__version__}")
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
-        _repl(resume=resume)
+        _repl(resume=resume, profile_name=profile)
 
 
 def main() -> None:

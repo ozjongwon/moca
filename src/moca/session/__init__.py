@@ -92,6 +92,15 @@ class Session:
         self.history: list[dict[str, str]] = list(history) if history is not None else []
         # Append-only transcript path for this project directory (ticket #5).
         self._transcript_path = transcript.session_path(project_dir)
+        # Record the Active Profile in the transcript so ``--resume`` can
+        # restore it (ticket #5: "Active Profile at close restored on resume").
+        transcript.append(
+            transcript.Event(
+                type=transcript.MODEL_SWITCH,
+                data={"profile": self.profile.name},
+            ),
+            self.project_dir,
+        )
         self.tools = create_default_tools(
             project_dir=project_dir, tool_output_chars=self.limits.tool_output_chars
         )
@@ -160,9 +169,15 @@ class Session:
         self.history.append({"role": "assistant", "content": reply})
 
         # Record the assistant event with per-step token usage (ticket #5).
+        # Each usage entry carries its own step number so replay() can derive
+        # per-Step usage from the transcript alone.
         usage = [
-            {"input_tokens": u.input_tokens, "output_tokens": u.output_tokens}
-            for u in result.steps_usage
+            {
+                "step": index + 1,
+                "input_tokens": u.input_tokens,
+                "output_tokens": u.output_tokens,
+            }
+            for index, u in enumerate(result.steps_usage)
         ]
         transcript.append(
             transcript.Event(
