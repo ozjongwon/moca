@@ -76,7 +76,16 @@ def replay(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     prior session is not an error.
     """
     messages: list[dict[str, Any]] = []
-    state: dict[str, Any] = {"active_profile": None, "model_switches": []}
+    state: dict[str, Any] = {
+        "active_profile": None,
+        "model_switches": [],
+        # The size of the context the next Step will send, derived from the
+        # most recent assistant event's last per-Step usage entry (input
+        # tokens = the full transcript re-sent on that Step). 0 for a fresh
+        # session. Used by the /model smaller-context warning (UC7) so it is
+        # recovered on --resume rather than tracked out of band.
+        "context_used": 0,
+    }
 
     if not path.is_file():
         return messages, state
@@ -93,6 +102,12 @@ def replay(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 messages.append({"role": "user", "content": data.get("content", "")})
             elif etype == ASSISTANT:
                 messages.append({"role": "assistant", "content": data.get("content", "")})
+                # The last Step's input_tokens is the transcript size the next
+                # Step will send — the figure the context-window warning needs.
+                usage = cast(list[Any], data.get("usage") or [])
+                if usage:
+                    last = cast(dict[str, Any], usage[-1])
+                    state["context_used"] = int(last.get("input_tokens") or 0)
             elif etype == MODEL_SWITCH:
                 profile = data.get("profile")
                 if profile is not None:

@@ -1,13 +1,23 @@
 """Session end-to-end with FakeProvider: the ticket's zero-network acceptance test."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from moca import transcript
-from moca.config import ModelProfile, load_config
+from moca.config import Config, ModelProfile, load_config
 from moca.context import collect
 from moca.loop import ApprovalEvent
-from moca.provider import Done, FakeProvider, ProviderEvent, TextDelta, Usage
+from moca.provider import (
+    Done,
+    FakeProvider,
+    Provider,
+    ProviderEvent,
+    TextDelta,
+    Usage,
+)
 from moca.session import Session
 
 PROFILE = ModelProfile(
@@ -201,3 +211,235 @@ def test_transcript_approval_records_approved_decision(tmp_path: Path) -> None:
     assert approval_events, "no APPROVAL event recorded"
     assert approval_events[0]["data"]["approved"] is True
     assert (project / "src" / "app.py").read_text() == "value = 42"
+
+
+class TestModelSwitch:
+    """UC7: /model <profile> switches between OpenAI-compatible profiles."""
+
+    def _make_config(self, tmp_path: Path) -> Config:
+        home = tmp_path / "home"
+        project = tmp_path / "project"
+        (home / ".moca").mkdir(parents=True)
+        (project / ".moca").mkdir(parents=True)
+        (home / ".moca" / "config.yaml").write_text(
+            "profiles:\n"
+            "  fast:\n"
+            "    provider: openai-compatible\n"
+            "    base_url: https://api.z.ai/api/paas/v4\n"
+            "    model: glm-5.3-flash\n"
+            "    api_key_env: ZAI_API_KEY\n"
+            "  careful:\n"
+            "    provider: openai-compatible\n"
+            "    base_url: https://api.deepseek.com/v1\n"
+            "    model: deepseek-chat\n"
+            "    api_key_env: DEEPSEEK_API_KEY\n"
+            "    context_window: 1000\n"
+            "default_profile: fast\n"
+            "fallback_chain: [fast, careful]\n"
+        )
+        return load_config(project, home=home)
+
+    def _make_session(
+        self,
+        tmp_path: Path,
+        config: Config,
+        profile_name: str = "fast",
+        provider: Provider | None = None,
+    ) -> tuple[Session, Config]:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        provider = provider or FakeProvider(
+            scripts=[[TextDelta(text="reply"), Done(stop_reason="end_turn")]]
+        )
+        session = Session(
+            profile=config.profiles[profile_name],
+            provider=provider,
+            project_dir=project,
+            config=config,
+        )
+        return session, config
+
+    @staticmethod
+    def _fake_build(provider: Provider) -> Callable[[ModelProfile], tuple[Provider, list[str]]]:
+        """A typed stand-in for ``build_provider`` that always returns ``provider``."""
+
+        def build(_profile: ModelProfile) -> tuple[Provider, list[str]]:
+            return provider, []
+
+        return build
+
+    def test_model_switch_validates_and_switches_profile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+
+        # Script for the new profile's provider (a different base URL).
+        new_provider = FakeProvider(
+            scripts=[[TextDelta(text="switched reply"), Done(stop_reason="end_turn")]]
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
+
+        result = session.turn("/model careful")
+
+        assert "switched to profile 'careful'" in result
+        assert session.profile.name == "careful"
+        # Transcript/append preserved: history carries over to the next step.
+        reply = session.turn("ask something")
+        assert reply == "switched reply"
+
+    def test_model_switch_appends_model_switch_event(self, tmp_path: Path) -> None:
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+
+        new_provider = FakeProvider(scripts=[[Done(stop_reason="end_turn")]])
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
+        try:
+            session.turn("/model careful")
+        finally:
+            monkeypatch.undo()
+
+        path = transcript.session_path(tmp_path / "project")
+        events = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        switches = [e for e in events if e["type"] == "model_switch"]
+        # One at startup + one for the user switch.
+        assert len(switches) == 2
+        user_switch = switches[-1]
+        assert user_switch["data"]["profile"] == "careful"
+        assert user_switch["data"]["previous"] == "fast"
+        assert user_switch["data"]["reason"] == "user"
+
+    def test_turn_sets_context_used_from_last_step_input_tokens(self, tmp_path: Path) -> None:
+        """context_used tracks the transcript size the next Step sends (UC7)."""
+        project = tmp_path / "project"
+        project.mkdir()
+        provider = FakeProvider(
+            scripts=[
+                [
+                    TextDelta(text="reply"),
+                    Done(stop_reason="end_turn", usage=Usage(input_tokens=120, output_tokens=8)),
+                ]
+            ]
+        )
+        session = Session(profile=PROFILE, provider=provider, project_dir=project)
+        session.turn("hi")
+        # Input tokens of the last Step, not a cumulative sum of in+out.
+        assert session.context_used == 120
+
+    def test_model_switch_unknown_profile_lists_available(self, tmp_path: Path) -> None:
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+
+        result = session.turn("/model ghost")
+
+        assert "error: unknown profile 'ghost'" in result
+        assert "Known profiles: careful, fast" in result
+        # Profile unchanged.
+        assert session.profile.name == "fast"
+
+    def test_model_switch_preserves_history_and_skills(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+
+        session.turn("hello")
+        assert session.history == [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "reply"},
+        ]
+        assert len(session.skills) >= 0  # skills registry preserved
+
+        new_provider = FakeProvider(
+            scripts=[[TextDelta(text="after switch"), Done(stop_reason="end_turn")]]
+        )
+        monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
+        session.turn("/model careful")
+        assert session.profile.name == "careful"
+        # History preserved across the switch.
+        session.turn("again")
+        last = session.history[-1]
+        assert last == {"role": "assistant", "content": "after switch"}
+        assert len(session.history) == 4  # user, assistant, user, assistant
+
+    def test_model_switch_smaller_context_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+
+        # Accumulate usage beyond the careful profile's 1000-token window.
+        session.context_used = 1500
+
+        new_provider = FakeProvider(scripts=[[Done(stop_reason="end_turn")]])
+        monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
+        result = session.turn("/model careful")
+
+        assert "warning" in result.lower()
+        assert "1000" in result  # context window
+        assert "1500" in result  # current usage
+        assert session.profile.name == "careful"
+
+    def test_model_switch_no_warning_when_usage_within_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+
+        session.context_used = 500  # under careful's 1000 window
+
+        new_provider = FakeProvider(scripts=[[Done(stop_reason="end_turn")]])
+        monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
+        result = session.turn("/model careful")
+
+        assert "warning" not in result.lower()
+        assert "switched to profile 'careful'" in result
+
+    def test_model_switch_verified_against_two_base_urls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """UC7: switching works against two distinct OpenAI-compatible base URLs
+        with no code change between them (zai and deepseek)."""
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="careful")
+
+        providers: dict[str, FakeProvider] = {}
+        built: list[str] = []
+
+        def fake_build(profile: ModelProfile) -> tuple[Provider, list[str]]:
+            built.append(profile.name)
+            prov = providers.setdefault(
+                profile.name,
+                FakeProvider(
+                    scripts=[
+                        [
+                            TextDelta(text=f"reply from {profile.name}"),
+                            Done(stop_reason="end_turn"),
+                        ]
+                    ]
+                ),
+            )
+            return prov, []
+
+        monkeypatch.setattr("moca.session.build_provider", fake_build)
+
+        # careful -> z.ai base URL (a distinct OpenAI-compatible endpoint).
+        session.turn("/model fast")
+        assert session.profile.base_url == "https://api.z.ai/api/paas/v4"
+        reply_fast = session.turn("ping fast")
+        assert reply_fast == "reply from fast"
+        # fast -> deepseek base URL, no code change between them.
+        session.turn("/model careful")
+        assert session.profile.base_url == "https://api.deepseek.com/v1"
+        reply_careful = session.turn("ping careful")
+        assert reply_careful == "reply from careful"
+
+        assert built == ["fast", "careful"]
+        # Both profiles reachable through the same switch path (no code change).

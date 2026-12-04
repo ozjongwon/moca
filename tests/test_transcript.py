@@ -235,3 +235,22 @@ def test_transcript_records_per_step_token_usage(tmp_path: Path) -> None:
     assert assistant_events[1]["data"]["usage"] == [
         {"step": 1, "input_tokens": 5, "output_tokens": 6}
     ]
+
+
+def test_replay_derives_context_used_from_last_step_input_tokens(tmp_path: Path) -> None:
+    """Transcript is truth: replay recovers the context size for the /model warning."""
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    provider = FakeProvider(
+        scripts=[
+            [TextDelta(text="a"), Done(stop_reason="end_turn", usage=Usage(3, 4))],
+            [TextDelta(text="b"), Done(stop_reason="end_turn", usage=Usage(11, 6))],
+        ]
+    )
+    session = Session(profile=PROFILE, provider=provider, project_dir=project)
+    session.turn("one")
+    session.turn("two")
+
+    _, state = transcript.replay(transcript.session_path(project))
+    # The last assistant event's input_tokens (not a cumulative sum).
+    assert state["context_used"] == 11

@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from moca import transcript
-from moca.config import DEFAULT_SKILLS_DIRS, Limits, ModelProfile, resolve_api_key
+from moca.config import DEFAULT_SKILLS_DIRS, Config, Limits, ModelProfile, resolve_api_key
 from moca.context import collect
 from moca.loop import (
     ApprovalEvent,
@@ -91,12 +91,15 @@ class Session:
         system_prompt: str = _BASE_SYSTEM_PROMPT,
         limits: Limits | None = None,
         safety: SafetyPolicy | None = None,
+        config: Config | None = None,
         history: list[dict[str, str]] | None = None,
         skills_dirs: list[str] | None = None,
+        context_used: int = 0,
     ) -> None:
         self.profile = profile
         self.provider = provider
         self.project_dir = project_dir
+        self.config = config
         self.limits = limits if limits is not None else Limits()
         # Skill Registry: discover skills from the configured dirs (ticket #8 /
         # ticket #9). Relative dirs resolve against the project directory.
@@ -135,6 +138,11 @@ class Session:
         )
         # Safety Policy from config; defaults to ship-defaults when not given.
         self.safety = safety if safety is not None else SafetyPolicy()
+        # The size of the context the next Step will send (input tokens of the
+        # most recent Step). Seeds the /model smaller-context warning (UC7).
+        # Recovered from the transcript on --resume (Transcript is truth);
+        # updated to the last Step's input_tokens after each Turn.
+        self.context_used = context_used
 
     def turn(
         self,
@@ -160,7 +168,7 @@ class Session:
         """
         stripped = user_text.strip()
         if stripped.startswith("/"):
-            return self._run_skill_turn(stripped, on_event=on_event, on_approval=on_approval)
+            return self._run_slash_command(stripped, on_event=on_event, on_approval=on_approval)
 
         transcript.append(
             transcript.Event(type=transcript.USER, data={"content": user_text}),
@@ -260,6 +268,10 @@ class Session:
             ),
             self.project_dir,
         )
+        # Track the transcript size the next Step will send: the input tokens
+        # of the last Step (the full context re-sent), which is what the /model
+        # smaller-context warning (UC7) compares against a new window.
+        self.context_used = result.steps_usage[-1].input_tokens if result.steps_usage else 0
         return reply
 
     def _run_skill_turn(
@@ -340,7 +352,101 @@ class Session:
             ),
             self.project_dir,
         )
+        self.context_used = result.steps_usage[-1].input_tokens if result.steps_usage else 0
         return reply
+
+    def _run_slash_command(
+        self,
+        stripped: str,
+        on_event: Callable[[LoopEvent], None] | None = None,
+        on_approval: Callable[[ApprovalEvent], bool] | None = None,
+    ) -> str:
+        """Dispatch a ``/command args`` line to harness slash commands or skills.
+
+        ``/model <profile>`` is a harness-level slash command: it validates the
+        profile name, switches the Active Profile, appends ``model_switch``,
+        and preserves the transcript and loaded skills (UC7). Everything else
+        starting with ``/`` routes to Skill invocation (UC5).
+        """
+        rest = stripped[1:].strip()
+        if not rest:
+            return "error: empty command — use /<command> [args]"
+
+        name, _, args = rest.partition(" ")
+
+        # Harness-level slash commands. ``/model`` switches the Active Profile.
+        if name == "model":
+            return self._handle_model_switch(args.strip())
+
+        return self._run_skill_turn(stripped, on_event=on_event, on_approval=on_approval)
+
+    def _handle_model_switch(self, profile_name: str) -> str:
+        """Switch the Active Profile mid-Session (UC7).
+
+        Validates the profile name against ``config.profiles``. Unknown names
+        list available ones. On success: sets the Active Profile, rebuilds the
+        Provider, appends ``model_switch`` to the transcript, preserves history
+        and loaded skills, and warns before the next Step when the new
+        profile's context window is smaller than current transcript usage.
+        """
+        config = self.config
+        if config is None:
+            return "error: /model is not available without config"
+
+        # Unknown profile names list available ones (UC7).
+        if profile_name not in config.profiles:
+            known = sorted(config.profiles)
+            return (
+                f"error: unknown profile '{profile_name}'. "
+                f"Known profiles: {', '.join(known) or 'none'}"
+            )
+
+        new_profile = config.profiles[profile_name]
+        if new_profile == self.profile:
+            return f"already on profile '{profile_name}'"
+
+        # Smaller-context warning: if the new profile's context window is
+        # smaller than the transcript's current size (the input tokens the
+        # next Step would send), warn before the next Step. ``None`` or 0
+        # windows can't warn.
+        warning: str | None = None
+        if (
+            new_profile.context_window is not None
+            and new_profile.context_window > 0
+            and self.context_used > new_profile.context_window
+        ):
+            warning = (
+                f"[moca] warning: switching to '{profile_name}' "
+                f"({new_profile.context_window} token context window) while the "
+                f"transcript is ~{self.context_used} tokens — the new "
+                f"profile's window is smaller than current usage. Consider "
+                f"resuming in a fresh session."
+            )
+
+        # Switch the Active Profile and rebuild its Provider. History,
+        # transcript, and loaded skills are preserved (UC7).
+        previous_name = self.profile.name
+        self.profile = new_profile
+        self.provider, warnings = build_provider(new_profile)
+        transcript.append(
+            transcript.Event(
+                type=transcript.MODEL_SWITCH,
+                data={
+                    "profile": self.profile.name,
+                    "previous": previous_name,
+                    "reason": "user",
+                },
+            ),
+            self.project_dir,
+        )
+
+        out: list[str] = []
+        if warning:
+            out.append(warning)
+        for w in warnings:
+            out.append(f"[moca] warning: {w}")
+        out.append(f"switched to profile '{profile_name}'")
+        return "\n".join(out)
 
     def banner(self) -> str:
         """Startup line: Active Profile name and skills-discovered count."""

@@ -131,3 +131,51 @@ def test_one_shot_aborts_nonzero_on_approval(
 
     assert result.exit_code == 1, result.output
     assert "one-shot: auto-rejecting" in result.output
+
+
+def test_repl_model_switch_between_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UC7: /model <profile> switches the Active Profile from the REPL."""
+    home = tmp_path / "home"
+    (home / ".moca").mkdir(parents=True)
+    project = tmp_path / "project"
+    (project / ".moca").mkdir(parents=True)
+    (project / ".moca" / "config.yaml").write_text(
+        "profiles:\n"
+        "  fast:\n    provider: fake\n"
+        "  careful:\n    provider: fake\n"
+        "default_profile: fast\n"
+        "fallback_chain: [fast, careful]\n"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(project)
+
+    result = CliRunner().invoke(app, [], input="/model careful\n/quit\n")
+
+    assert result.exit_code == 0, result.output
+    assert "Active profile: fast" in result.output  # started on fast
+    # The confirmation is printed exactly once (not double-rendered).
+    assert result.output.count("switched to profile 'careful'") == 1
+
+
+def test_repl_model_switch_unknown_profile_lists_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UC7: an unknown profile name lists the available ones and does not crash."""
+    home = tmp_path / "home"
+    (home / ".moca").mkdir(parents=True)
+    project = tmp_path / "project"
+    (project / ".moca").mkdir(parents=True)
+    (project / ".moca" / "config.yaml").write_text(
+        "profiles:\n  fast:\n    provider: fake\n  careful:\n    provider: fake\n"
+        "default_profile: fast\n"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(project)
+
+    result = CliRunner().invoke(app, [], input="/model ghost\n/quit\n")
+
+    assert result.exit_code == 0, result.output
+    assert "unknown profile 'ghost'" in result.output
+    assert "careful, fast" in result.output

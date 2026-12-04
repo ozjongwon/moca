@@ -53,12 +53,16 @@ def _repl(resume: bool = False, profile_name: str | None = None, one_shot: bool 
     project_dir = Path.cwd()
     profile: ModelProfile | None = None
     history: list[dict[str, str]] = []
+    context_used = 0
 
     if resume:
         path = transcript.session_path(project_dir)
         messages, state = transcript.replay(path)
         if messages:
             history = messages
+        # Transcript is truth: recover the context size the next Step will
+        # send so the /model smaller-context warning works right after resume.
+        context_used = int(state.get("context_used") or 0)
         # Restore Active Profile from the transcript unless no profile was
         # ever recorded (then fall back to the config default).
         restored = state.get("active_profile")
@@ -96,8 +100,10 @@ def _repl(resume: bool = False, profile_name: str | None = None, one_shot: bool 
         project_dir=project_dir,
         limits=config.limits,
         safety=config.safety,
+        config=config,
         history=history,
         skills_dirs=config.skills_dirs,
+        context_used=context_used,
     )
     console.print(f"[bold]moca {__version__}[/bold] — {session.banner()}")
     for warning in warnings:
@@ -121,6 +127,8 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
     """Stream one turn; returns False if one-shot auto-rejected an Approval."""
 
     rejected = False
+
+    stripped = user_text.strip()
 
     def render(event: LoopEvent) -> None:
         if isinstance(event, ToolCall):
@@ -176,11 +184,18 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
 
     console.print("[bold green]moca> [/bold green]", end="")
     try:
-        session.turn(user_text, on_event=render, on_approval=approve)
+        result = session.turn(user_text, on_event=render, on_approval=approve)
     except ProviderStreamError as exc:
         console.print(f"\n[red]provider error: {exc}[/red]")
         return False
     console.print()
+    # Harness-level slash commands (e.g. /model) return a confirmation string
+    # instead of streaming a reply through ``render``; print it so the user
+    # sees the outcome. Skill turns (/<skill>) stream their reply via render,
+    # so they must not be printed again here.
+    command, _, _ = stripped[1:].partition(" ")
+    if command == "model":
+        console.print(result)
     return not rejected
 
 
