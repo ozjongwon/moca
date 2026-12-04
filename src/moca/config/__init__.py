@@ -51,6 +51,13 @@ class Limits:
     context_warn_pct: int = 80
 
 
+DEFAULT_SKILLS_DIRS: list[str] = [
+    ".moca/skills",
+    "~/.moca/skills",
+    "skills/",
+]
+
+
 @dataclass(frozen=True)
 class Config:
     profiles: dict[str, ModelProfile]
@@ -58,6 +65,7 @@ class Config:
     fallback_chain: list[str]
     limits: Limits = field(default_factory=Limits)
     safety: SafetyPolicy = field(default_factory=SafetyPolicy)
+    skills_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_SKILLS_DIRS))
 
 
 def resolve_api_key(profile: ModelProfile) -> str | None:
@@ -98,6 +106,7 @@ def load_config(cwd: Path, home: Path | None = None) -> Config:
         fallback_chain=fallback_chain,
         limits=_build_limits(project, user),
         safety=_build_safety(project, user),
+        skills_dirs=_build_skills_dirs(project, user),
     )
 
 
@@ -196,6 +205,20 @@ def _build_limits(project: dict[str, object], user: dict[str, object]) -> Limits
         failure_stop=failure_stop,
         context_warn_pct=context_warn_pct,
     )
+
+
+def _build_skills_dirs(project: dict[str, object], user: dict[str, object]) -> list[str]:
+    """Skill directories: project overrides user; defaults ship last."""
+    raw = project.get("skills", user.get("skills"))
+    if raw is None:
+        return list(DEFAULT_SKILLS_DIRS)
+    if not isinstance(raw, dict):
+        raise ConfigError("skills must be a mapping")
+    raw_mapping = cast(dict[str, object], raw)
+    dirs_raw = raw_mapping.get("dirs", DEFAULT_SKILLS_DIRS)
+    if not isinstance(dirs_raw, list):
+        raise ConfigError("skills.dirs must be a list")
+    return [str(d) for d in cast(list[object], dirs_raw)]
 
 
 def _read_yaml(path: Path, source: str) -> dict[str, object]:

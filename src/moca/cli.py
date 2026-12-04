@@ -97,6 +97,7 @@ def _repl(resume: bool = False, profile_name: str | None = None, one_shot: bool 
         limits=config.limits,
         safety=config.safety,
         history=history,
+        skills_dirs=config.skills_dirs,
     )
     console.print(f"[bold]moca {__version__}[/bold] — {session.banner()}")
     for warning in warnings:

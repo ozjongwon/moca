@@ -18,6 +18,7 @@ from typing import Any
 
 from moca.sandbox import TRUNCATION_MARKER, SandboxOpts
 from moca.sandbox import run as sandbox_run
+from moca.skills import Skill
 
 
 class ToolError(Exception):
@@ -100,6 +101,7 @@ def create_default_tools(
     project_dir: Path,
     tool_output_chars: int = 20_000,
     bash_timeout_s: int = 120,
+    skills: dict[str, Skill] | None = None,
 ) -> ToolRegistry:
     """The v1 tool set — read, glob, grep plus write, edit and bash — rooted at the project dir.
 
@@ -109,18 +111,21 @@ def create_default_tools(
 
     bash runs inside the bubblewrap sandbox (project writable, rest read-only,
     network off by default), honoring the timeout and output cap.
+
+    The ``skill`` Tool performs a Skill Load by name (UC6): the model can load
+    a Skill's body into context on demand through this generic Tool.
     """
-    return ToolRegistry(
-        tools=[
-            _make_read(project_dir),
-            _make_write(project_dir),
-            _make_edit(project_dir),
-            _make_glob(project_dir),
-            _make_grep(project_dir),
-            _make_bash(timeout_s=bash_timeout_s, output_cap=tool_output_chars),
-        ],
-        max_output_chars=tool_output_chars,
-    )
+    tools: list[Tool] = [
+        _make_read(project_dir),
+        _make_write(project_dir),
+        _make_edit(project_dir),
+        _make_glob(project_dir),
+        _make_grep(project_dir),
+        _make_bash(timeout_s=bash_timeout_s, output_cap=tool_output_chars),
+    ]
+    if skills is not None:
+        tools.append(_make_skill(skills))
+    return ToolRegistry(tools, max_output_chars=tool_output_chars)
 
 
 def _resolve(project_dir: Path, raw: object) -> Path:
@@ -490,4 +495,49 @@ def _make_bash(
         },
         run=run,
         preview=preview,
+    )
+
+
+def _make_skill(skills: dict[str, Skill]) -> Tool:
+    """The ``skill`` Tool: perform a Skill Load by name (UC6).
+
+    Returns the Skill's body as text so the model can read it on demand. The
+    harness records the ``skill_load`` in the transcript via the loop's
+    Approval flow — the tool itself just returns the body.
+    """
+
+    def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        name = str(args.get("name", "")).strip()
+        if not name:
+            return "error: missing required argument 'name'"
+        try:
+            skill = skills[name]
+        except KeyError:
+            import difflib
+
+            suggestions = difflib.get_close_matches(name, list(skills.keys()), n=4, cutoff=0.3)
+            hint = f"\n  Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+            return f"error: unknown skill '{name}'{hint}"
+        return f"# Skill: {skill.name}\n\n{skill.description}\n\n---\n\n{skill.body}"
+
+    return Tool(
+        name="skill",
+        description=(
+            "Load a Skill's body into context by name. Takes a single "
+            "``name`` argument (the skill to load) and returns its full "
+            "instruction body so the model can follow it on this turn. Only "
+            "each skill's name and description are visible until it is "
+            "loaded (Progressive Disclosure)."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Name of the skill to load (e.g. tdd, grilling)",
+                }
+            },
+            "required": ["name"],
+        },
+        run=run,
     )
