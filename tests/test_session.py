@@ -1,9 +1,12 @@
 """Session end-to-end with FakeProvider: the ticket's zero-network acceptance test."""
 
+import json
 from pathlib import Path
 
+from moca import transcript
 from moca.config import ModelProfile, load_config
 from moca.context import collect
+from moca.loop import ApprovalEvent
 from moca.provider import Done, FakeProvider, ProviderEvent, TextDelta, Usage
 from moca.session import Session
 
@@ -115,3 +118,52 @@ def test_config_loads_through_the_real_seam(tmp_path: Path) -> None:
     cfg = load_config(project, home=home)
     assert cfg.default_profile == "real"
     assert collect(project) == []  # no context files in empty project
+
+
+def test_transcript_approval_records_approved_decision(tmp_path: Path) -> None:
+
+    from moca.provider import Done, ToolCall
+    from moca.session import Session
+
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    (project / "src").mkdir(exist_ok=True)
+    (project / "src" / "app.py").write_text("value = 41\n")
+
+    provider = FakeProvider(
+        scripts=[
+            [
+                TextDelta(text="editing..."),
+                ToolCall(
+                    id="t1",
+                    name="write",
+                    arguments='{"path": "src/app.py", "content": "value = 42"}',
+                ),
+                Done(stop_reason="tool_calls"),
+            ],
+            [TextDelta(text="written"), Done(stop_reason="end_turn")],
+        ]
+    )
+    session = Session(profile=PROFILE, provider=provider, project_dir=project)
+
+    approved_events: list[bool] = []
+
+    def on_approval(event: ApprovalEvent) -> bool:
+        approved_events.append(event.approved)
+        return True
+
+    session.turn(
+        "edit app.py",
+        on_event=lambda ev: None,
+        on_approval=on_approval,
+    )
+
+    # The transcript records the final (approved=True) decision.
+    path = transcript.session_path(project)
+    events = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    approval_events = [e for e in events if e["type"] == "approval"]
+    assert approval_events, "no APPROVAL event recorded"
+    assert approval_events[0]["data"]["approved"] is True
+    assert (project / "src" / "app.py").read_text() == "value = 42"

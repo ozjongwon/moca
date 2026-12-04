@@ -357,3 +357,43 @@ class TestApproval:
         tool_msg = second.messages[2]
         assert "not allowed" in tool_msg["content"].lower()
         assert result.reply == "fine"
+
+    def test_approval_event_records_final_decision(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        (project / "src").mkdir(exist_ok=True)
+        (project / "src" / "app.py").write_text("value = 41\n")
+        provider = FakeProvider(
+            scripts=[
+                script(
+                    tool_call("t1", "write", path="src/app.py", content="value = 42\n"),
+                    done(),
+                ),
+                script(TextDelta(text="written"), done()),
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy()
+        decided: list[bool] = []
+
+        def on_approval(event: ApprovalEvent) -> bool:
+            # The callback makes the decision; it returns whether to approve.
+            decided.append(True)
+            return True
+
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=10,
+            on_approval=on_approval,
+        )
+        # The callback was invoked and the approval was applied (file written).
+        assert decided == [True]
+        assert result.reply == "written"
+        assert (project / "src" / "app.py").read_text() == "value = 42\n"

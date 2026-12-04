@@ -53,12 +53,12 @@ class ToolResultEvent:
     is_error: bool
 
 
-@dataclass(frozen=True)
+@dataclass
 class ApprovalEvent:
     name: str
     arguments: str
     diff: str
-    approved: bool
+    approved: bool = False
 
 
 LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent | TextDelta | ApprovalEvent
@@ -204,10 +204,14 @@ def run_turn(
                     name=call.name,
                     arguments=call.arguments,
                     diff=diff,
-                    approved=False,
                 )
-                emit(approval)
+                # Let the caller (e.g. CLI) render the diff and decide. The
+                # event is mutated with the decision *before* it is emitted,
+                # so the transcript always records the final approved value
+                # (ARCHITECTURE.md principle 4: "Transcript is truth").
                 approved = bool(on_approval and on_approval(approval))
+                approval.approved = approved
+                emit(approval)
                 if not approved:
                     result_text = f"error: tool '{call.name}' rejected by user"
                     is_error = True
