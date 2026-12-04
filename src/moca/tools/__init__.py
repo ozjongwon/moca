@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-_TRUNCATION_MARKER = "... [truncated: showing first {shown} of {total} characters]"
+from moca.sandbox import TRUNCATION_MARKER, SandboxOpts
+from moca.sandbox import run as sandbox_run
 
 
 class ToolError(Exception):
@@ -53,7 +54,7 @@ class Tool:
 def _truncate(output: str, max_chars: int) -> str:
     if max_chars <= 0 or len(output) <= max_chars:
         return output
-    marker = _TRUNCATION_MARKER.format(shown=max_chars, total=len(output))
+    marker = TRUNCATION_MARKER.format(shown=max_chars, total=len(output))
     return output[:max_chars] + "\n" + marker
 
 
@@ -95,12 +96,19 @@ class ToolRegistry:
         return _truncate(tool.run(args, ctx), self._max_output_chars)
 
 
-def create_default_tools(project_dir: Path, tool_output_chars: int = 20_000) -> ToolRegistry:
-    """The v1 tool set — read, glob, grep plus write and edit — rooted at the project dir.
+def create_default_tools(
+    project_dir: Path,
+    tool_output_chars: int = 20_000,
+    bash_timeout_s: int = 120,
+) -> ToolRegistry:
+    """The v1 tool set — read, glob, grep plus write, edit and bash — rooted at the project dir.
 
     write and edit need Approval before anything is written. The tools
     themselves never prompt; they return a unified diff so the loop/cli can
     render it and the user can approve or reject.
+
+    bash runs inside the bubblewrap sandbox (project writable, rest read-only,
+    network off by default), honoring the timeout and output cap.
     """
     return ToolRegistry(
         tools=[
@@ -109,6 +117,7 @@ def create_default_tools(project_dir: Path, tool_output_chars: int = 20_000) -> 
             _make_edit(project_dir),
             _make_glob(project_dir),
             _make_grep(project_dir),
+            _make_bash(timeout_s=bash_timeout_s, output_cap=tool_output_chars),
         ],
         max_output_chars=tool_output_chars,
     )
@@ -419,3 +428,66 @@ def _unified_diff(path: str, current: str, updated: str) -> str:
     if not lines:
         return "(no changes)"
     return "".join(lines)
+
+
+def _make_bash(
+    *,
+    timeout_s: int = 120,
+    output_cap: int = 20_000,
+) -> Tool:
+    """Run a shell command inside the bubblewrap sandbox.
+
+    Returns ``exit_code``, ``stdout`` and ``stderr`` as text plus a
+    truncated flag, all flattened into a single text result for the model.
+    """
+
+    def preview(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        try:
+            command = _arg(args, "command")
+        except _ArgError as exc:
+            return f"error: {exc}"
+        return f"$ {command}"
+
+    @_safe_run
+    def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
+        command = _arg(args, "command")
+        result = sandbox_run(
+            command,
+            SandboxOpts(
+                project_dir=ctx.project_dir,
+                timeout_s=timeout_s,
+                network=False,
+                output_cap=output_cap,
+            ),
+        )
+        lines = [
+            f"exit_code: {result.exit_code}",
+            "--- stdout ---",
+            result.stdout,
+            "--- stderr ---",
+            result.stderr,
+        ]
+        return "\n".join(lines)
+
+    return Tool(
+        name="bash",
+        description=(
+            "Run a shell command inside the bubblewrap sandbox. The project "
+            "directory is writable; the rest of the filesystem is read-only; "
+            "network is off. Returns exit_code, stdout and stderr. Output is "
+            "truncated past the size cap with a marker. Requires Approval "
+            "before running."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command to run inside the sandbox",
+                }
+            },
+            "required": ["command"],
+        },
+        run=run,
+        preview=preview,
+    )

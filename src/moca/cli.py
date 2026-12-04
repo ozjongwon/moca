@@ -124,24 +124,48 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
         if isinstance(event, ToolCall):
             console.print(f"[dim]tool: {event.name}({event.arguments})[/dim]")
         elif isinstance(event, ToolResultEvent):
-            console.print(f"[dim]tool result: {event.name}[/dim]")
+            # Read-only tools (read/glob/grep) are informational; skip their
+            # results to keep the output quiet. bash results are redundant
+            # after approval (the command was already shown), so skip those
+            # too. Show errors and everything else.
+            read_only = {"read", "glob", "grep", "bash"}
+            if event.is_error or event.name not in read_only:
+                console.print(f"[dim]tool result: {event.name}[/dim]")
         elif isinstance(event, TextDelta):
             console.print(event.text, end="")
 
     def approve(event: ApprovalEvent) -> bool:
-        """Render the diff and ask the user to approve or reject."""
+        """Render the command or diff and ask the user to approve or reject."""
+        # Ensure previous output is flushed before we prompt, so the approve
+        # line never runs into a trailing tool result or model text.
+        console.file.flush()
         console.print()
         console.print("[bold yellow]Approval needed[/bold yellow]")
         console.print(f"[dim]tool: {event.name}[/dim]")
         console.print(f"[dim]arguments: {event.arguments}[/dim]")
-        console.print("\n[bold]Unified diff:[/bold]")
-        console.print(event.diff or "(no changes)")
+        if event.name == "bash":
+            # bash runs arbitrary shell commands (side-effecting), so it needs
+            # approval even though the sandbox confines what it can touch.
+            console.print("\n[bold]Command:[/bold]")
+            console.print(event.diff or "(no changes)")
+            console.print(
+                "[dim]bash runs arbitrary shell commands; approval is required "
+                "before anything executes.[/dim]"
+            )
+            console.print(
+                '[dim]To skip approval for read-only commands, add "bash" to '
+                "safety.allow in ~/.moca/config.yaml[/dim]"
+            )
+        else:
+            console.print("\n[bold]Unified diff:[/bold]")
+            console.print(event.diff or "(no changes)")
         if one_shot:
             console.print("\n[red]one-shot: auto-rejecting (would pause unattended)[/red]")
             nonlocal rejected
             rejected = True
             return False
-        answer = console.input("\n[bold cyan]approve? (y/N) [/bold cyan]")
+        console.file.flush()
+        answer = console.input("\n[bold cyan]approve? (y/N) — Enter rejects [/bold cyan]")
         return answer.strip().lower() in {"y", "yes"}
 
     console.print("[bold green]moca> [/bold green]", end="")

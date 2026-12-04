@@ -234,3 +234,80 @@ class TestEdit:
         )
         assert out.startswith("error: ")
         assert "no such file" in out
+
+
+class TestBash:
+    def test_bash_runs_command_inside_sandbox(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        out = run(bash, project, {"command": "echo hello-bash"})
+        assert "exit_code: 0" in out
+        assert "hello-bash" in out
+
+    def test_bash_writes_inside_project(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        out = run(bash, project, {"command": "echo inside > bfile.txt && cat bfile.txt"})
+        assert "exit_code: 0" in out
+        assert "inside" in out
+        assert (project / "bfile.txt").read_text() == "inside\n"
+
+    def test_bash_confined_to_project_dir(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        out = run(
+            bash,
+            project,
+            {"command": "echo attempt > /etc/hostname.new 2>&1 || echo WRITE-FAILED"},
+        )
+        assert "WRITE-FAILED" in out or out.startswith("error: ")
+
+    def test_bash_network_blocked(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        out = run(
+            bash,
+            project,
+            {
+                "command": (
+                    "(exec 3<>/dev/tcp/127.0.0.1/80) 2>/dev/null "
+                    "&& echo NET-OPEN || echo NET-BLOCKED"
+                )
+            },
+        )
+        assert "NET-BLOCKED" in out
+
+    def test_bash_returns_stderr_and_exit_code(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        out = run(bash, project, {"command": "echo err-msg >&2; exit 4"})
+        assert "exit_code: 4" in out
+        assert "err-msg" in out
+
+    def test_bash_output_truncated_past_cap(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project, tool_output_chars=100)
+        bash = tools["bash"]
+        out = run(bash, project, {"command": "python -c 'print(\"x\"*50000)' || true"})
+        assert "[truncated" in out
+        assert len(out) < 300
+
+    def test_bash_timeout_enforced(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project, bash_timeout_s=1)
+        bash = tools["bash"]
+        out = run(bash, project, {"command": "sleep 30"})
+        assert "exit_code: 124" in out
+        assert "timed out" in out.lower()
+
+    def test_bash_preview_shows_command(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        assert bash.preview is not None
+        preview = bash.preview({"command": "echo hello"}, ctx_for(project))
+        assert preview == "$ echo hello"
+
+    def test_bash_preview_missing_command_is_error(self, project: Path) -> None:
+        tools = create_default_tools(project_dir=project)
+        bash = tools["bash"]
+        assert bash.preview is not None
+        out = bash.preview({}, ctx_for(project))
+        assert out.startswith("error: ")
