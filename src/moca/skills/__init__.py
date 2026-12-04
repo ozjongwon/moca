@@ -96,16 +96,23 @@ def build_registry(dirs: list[str]) -> dict[str, Skill]:
 def describe(registry: dict[str, Skill]) -> str:
     """Render names + descriptions for the system prompt (Progressive Disclosure).
 
-    Only each skill's name and description are exposed here — bodies are
-    loaded on demand via ``load`` / ``invoke``.
+    Only model-invocable skills (those without ``disable-model-invocation``)
+    appear in the menu — user-invoked skills stay reachable via ``/name`` but
+    are hidden from the model's autonomous discovery. Bodies are loaded on
+    demand via ``load`` / ``invoke``.
     """
     if not registry:
         return ""
     lines = ["Available Skills (invoke with /<name> [args]):"]
     for name in sorted(registry):
         skill = registry[name]
+        if skill.disable_model_invocation:
+            continue
         hint = f" — {skill.argument_hint}" if skill.argument_hint else ""
         lines.append(f"  /{name}{hint}: {skill.description}")
+    if len(lines) == 1:
+        # Only the header — no model-invocable skills to show.
+        return ""
     return "\n".join(lines)
 
 

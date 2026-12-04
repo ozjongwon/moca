@@ -411,3 +411,142 @@ def test_config_skills_dirs_defaults_to_shipped_defaults(tmp_path: Path) -> None
 
     cfg = load_config(tmp_path / "project", home=tmp_path / "home")
     assert cfg.skills_dirs == list(DEFAULT_SKILLS_DIRS)
+
+
+def test_describe_excludes_disable_model_invocation_skills(tmp_path: Path) -> None:
+    """User-invoked skills (disable-model-invocation) stay out of the model's
+    menu but remain loadable by name."""
+    base = tmp_path / "skills"
+    _write_skill(
+        base,
+        "c",
+        "tdd",
+        """---
+name: tdd
+description: TDD
+disable-model-invocation: true
+---
+
+# TDD body""",
+    )
+    _write_skill(
+        base,
+        "c",
+        "grilling",
+        """---
+name: grilling
+description: Grill a plan
+---
+
+# Grilling body""",
+    )
+    registry = build_registry([str(base)])
+    rendered = describe(registry)
+
+    assert "/grilling: Grill a plan" in rendered
+    assert "/tdd" not in rendered  # user-invoked skill hidden from the menu
+
+
+def test_describe_returns_empty_when_all_skills_user_invoked(tmp_path: Path) -> None:
+    """When every skill is user-invoked only, describe() yields nothing — the
+    model sees no skills menu (Progressive Disclosure)."""
+    base = tmp_path / "skills"
+    _write_skill(
+        base,
+        "c",
+        "teach",
+        """---
+name: teach
+description: Teach a skill
+disable-model-invocation: true
+---
+
+# Teach body""",
+    )
+    registry = build_registry([str(base)])
+    assert describe(registry) == ""
+
+
+def test_describe_still_exposes_names_and_descriptions_only(tmp_path: Path) -> None:
+    """Progressive Disclosure: bodies never appear in the menu."""
+    base = tmp_path / "skills"
+    _write_skill(
+        base,
+        "c",
+        "alpha",
+        """---
+name: alpha
+description: first skill
+---
+
+body alpha secret""",
+    )
+    registry = build_registry([str(base)])
+    rendered = describe(registry)
+
+    assert "/alpha: first skill" in rendered
+    assert "body alpha secret" not in rendered
+
+
+def test_fake_provider_self_directed_skill_load(tmp_path: Path) -> None:
+    """FakeProvider self-directed skill load end-to-end (UC6): the model calls
+    the `skill` Tool, the body is loaded, a `skill_load` event is recorded,
+    and the model can then act on the loaded skill."""
+    from moca import transcript
+    from moca.config import ModelProfile
+    from moca.loop import ApprovalEvent
+    from moca.provider import Done, FakeProvider, TextDelta, ToolCall
+    from moca.session import Session
+
+    project = tmp_path / "project"
+    project.mkdir()
+    profile = ModelProfile(
+        name="test",
+        provider="openai-compatible",
+        base_url="https://x.example/v1",
+        model="m",
+    )
+    abs_skills = str(Path("skills/mattpocock").resolve())
+
+    # Step 1: the model wants to load the `tdd` skill. Step 2: it acts on the
+    # loaded skill body and replies.
+    scripts = [
+        [
+            ToolCall(
+                id="t1",
+                name="skill",
+                arguments='{"name": "tdd"}',
+            ),
+            Done(stop_reason="tool_calls"),
+        ],
+        [
+            TextDelta(text="Loaded TDD — will proceed red-green."),
+            Done(stop_reason="end_turn"),
+        ],
+    ]
+    session = Session(
+        profile=profile,
+        provider=FakeProvider(scripts=scripts),
+        project_dir=project,
+        skills_dirs=[abs_skills],
+    )
+    approved: list[bool] = []
+
+    def on_approval(event: ApprovalEvent) -> bool:
+        approved.append(True)
+        return True
+
+    reply = session.turn("implement login with tests", on_approval=on_approval)
+
+    assert reply == "Loaded TDD — will proceed red-green."
+    assert approved == [True]
+
+    events = [
+        json.loads(line)
+        for line in transcript.session_path(project).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    skill_loads = [e for e in events if e["type"] == "skill_load"]
+    assert skill_loads
+    assert skill_loads[0]["data"]["skill"] == "tdd"
+    assert skill_loads[0]["data"]["arguments"] == ""
