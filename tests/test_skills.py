@@ -357,6 +357,39 @@ def test_skill_tool_refuses_disable_model_invocation_skill(tmp_path: Path) -> No
     assert "/tdd" in result
 
 
+def test_skill_tool_records_skill_load_in_transcript(tmp_path: Path) -> None:
+    """UC6: a model-invoked Skill Load is noted in the session transcript."""
+    from moca import transcript
+    from moca.tools import ToolContext, create_default_tools
+
+    registry = create_default_tools(
+        tmp_path,
+        skills={
+            "tdd": Skill(
+                name="tdd",
+                description="TDD",
+                disable_model_invocation=False,
+                argument_hint=None,
+                path=Path("x"),
+                body="# TDD body",
+            )
+        },
+    )
+    skill_tool = registry["skill"]
+    result = skill_tool.run({"name": "tdd"}, ToolContext(project_dir=tmp_path))
+    assert "# TDD body" in result
+
+    events = [
+        json.loads(line)
+        for line in transcript.session_path(tmp_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    skill_loads = [e for e in events if e["type"] == "skill_load"]
+    assert skill_loads
+    assert skill_loads[0]["data"]["skill"] == "tdd"
+    assert skill_loads[0]["data"]["arguments"] == ""
+
+
 def test_config_skills_dirs_parse_from_yaml(tmp_path: Path) -> None:
     from moca.config import load_config
 

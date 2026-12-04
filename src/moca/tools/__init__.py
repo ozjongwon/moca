@@ -501,9 +501,9 @@ def _make_bash(
 def _make_skill(skills: dict[str, Skill]) -> Tool:
     """The ``skill`` Tool: perform a Skill Load by name (UC6).
 
-    Returns the Skill's body as text so the model can read it on demand. The
-    harness records the ``skill_load`` in the transcript via the loop's
-    Approval flow — the tool itself just returns the body.
+    Returns the Skill's body as text so the model can read it on demand and
+    records a ``skill_load`` event in the session transcript (UC6:
+    "Loaded Skills are noted in the Transcript").
     """
 
     def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
@@ -523,6 +523,15 @@ def _make_skill(skills: dict[str, Skill]) -> Tool:
                 f"error: skill '{name}' is not available to the model "
                 f"(disable-model-invocation is set). Invoke it with /{name} instead."
             )
+        from moca import transcript
+
+        transcript.append(
+            transcript.Event(
+                type=transcript.SKILL_LOAD,
+                data={"skill": name, "arguments": ""},
+            ),
+            ctx.project_dir,
+        )
         return f"# Skill: {skill.name}\n\n{skill.description}\n\n---\n\n{skill.body}"
 
     return Tool(
