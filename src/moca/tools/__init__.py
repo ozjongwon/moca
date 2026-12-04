@@ -260,22 +260,20 @@ def _make_write(project_dir: Path) -> Tool:
     """
 
     def preview(args: Mapping[str, Any], ctx: ToolContext) -> str:
-        path_str = _arg(args, "path")
+        loaded = _resolve_and_read(ctx, args, require_file=False)
+        if isinstance(loaded, str):
+            return loaded
+        path_str, _path, current = loaded
         content = _arg(args, "content", required=False)
-        path = _resolve(ctx.project_dir, path_str)
-        if path.is_dir():
-            return f"error: path is a directory: {path_str}"
-        current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
         return _unified_diff(path_str, current, content)
 
     @_safe_run
     def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
-        path_str = _arg(args, "path")
+        loaded = _resolve_and_read(ctx, args, require_file=False)
+        if isinstance(loaded, str):
+            return loaded
+        path_str, path, current = loaded
         content = _arg(args, "content", required=False)
-        path = _resolve(ctx.project_dir, path_str)
-        if path.is_dir():
-            return f"error: path is a directory: {path_str}"
-        current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
         diff = _unified_diff(path_str, current, content)
         path.write_text(content, encoding="utf-8")
         return diff
@@ -316,38 +314,26 @@ def _make_edit(project_dir: Path) -> Tool:
     """
 
     def preview(args: Mapping[str, Any], ctx: ToolContext) -> str:
-        path_str = _arg(args, "path")
+        loaded = _resolve_and_read(ctx, args, require_file=True)
+        if isinstance(loaded, str):
+            return loaded
+        path_str, _path, current = loaded
         old_string = _arg(args, "old_string")
         new_string = _arg(args, "new_string", required=False)
-        path = _resolve(ctx.project_dir, path_str)
-        if not path.is_file():
-            return f"error: no such file: {path_str}"
-        current = path.read_text(encoding="utf-8", errors="replace")
-        count = current.count(old_string)
-        if count == 0:
-            return f"error: old_string not found in {path_str}"
-        if count > 1:
-            return f"error: old_string matches {count} times in {path_str}; make it more specific"
-        updated = current.replace(old_string, new_string, 1)
-        return _unified_diff(path_str, current, updated)
+        return _edit_diff(path_str, current, old_string, new_string)
 
     @_safe_run
     def run(args: Mapping[str, Any], ctx: ToolContext) -> str:
-        path_str = _arg(args, "path")
+        loaded = _resolve_and_read(ctx, args, require_file=True)
+        if isinstance(loaded, str):
+            return loaded
+        path_str, path, current = loaded
         old_string = _arg(args, "old_string")
         new_string = _arg(args, "new_string", required=False)
-        path = _resolve(ctx.project_dir, path_str)
-        if not path.is_file():
-            return f"error: no such file: {path_str}"
-        current = path.read_text(encoding="utf-8", errors="replace")
-        count = current.count(old_string)
-        if count == 0:
-            return f"error: old_string not found in {path_str}"
-        if count > 1:
-            return f"error: old_string matches {count} times in {path_str}; make it more specific"
-        updated = current.replace(old_string, new_string, 1)
-        diff = _unified_diff(path_str, current, updated)
-        path.write_text(updated, encoding="utf-8")
+        diff = _edit_diff(path_str, current, old_string, new_string)
+        if not diff.startswith("error: "):
+            updated = current.replace(old_string, new_string, 1)
+            path.write_text(updated, encoding="utf-8")
         return diff
 
     return Tool(
@@ -380,6 +366,37 @@ def _make_edit(project_dir: Path) -> Tool:
         run=run,
         preview=preview,
     )
+
+
+def _resolve_and_read(
+    ctx: ToolContext, args: Mapping[str, Any], require_file: bool
+) -> str | tuple[str, Path, str]:
+    """Resolve a path, validate it, and return (path_str, path, current_text).
+
+    Returns an error string when the path is invalid for editing. When
+    ``require_file`` is True the path must be an existing file; otherwise a
+    nonexistent file is treated as empty (create).
+    """
+    path_str = _arg(args, "path")
+    path = _resolve(ctx.project_dir, path_str)
+    if require_file and not path.is_file():
+        return f"error: no such file: {path_str}"
+    if path.is_dir():
+        return f"error: path is a directory: {path_str}"
+    current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    return path_str, path, current
+
+
+def _edit_diff(path_str: str, current: str, old_string: str, new_string: str) -> str:
+    """Validate old_string and return the unified diff of the edit."""
+
+    count = current.count(old_string)
+    if count == 0:
+        return f"error: old_string not found in {path_str}"
+    if count > 1:
+        return f"error: old_string matches {count} times in {path_str}; make it more specific"
+    updated = current.replace(old_string, new_string, 1)
+    return _unified_diff(path_str, current, updated)
 
 
 def _unified_diff(path: str, current: str, updated: str) -> str:
