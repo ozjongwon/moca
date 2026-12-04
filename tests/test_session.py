@@ -256,6 +256,9 @@ class TestModelSwitch:
             provider=provider,
             project_dir=project,
             config=config,
+            # Restrict discovery to the project's own skills dir so the
+            # registry is deterministic regardless of the real ~/.moca/skills.
+            skills_dirs=[".moca/skills"],
         )
         return session, config
 
@@ -290,17 +293,15 @@ class TestModelSwitch:
         reply = session.turn("ask something")
         assert reply == "switched reply"
 
-    def test_model_switch_appends_model_switch_event(self, tmp_path: Path) -> None:
+    def test_model_switch_appends_model_switch_event(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         config = self._make_config(tmp_path)
         session, _ = self._make_session(tmp_path, config, profile_name="fast")
 
         new_provider = FakeProvider(scripts=[[Done(stop_reason="end_turn")]])
-        monkeypatch = pytest.MonkeyPatch()
         monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
-        try:
-            session.turn("/model careful")
-        finally:
-            monkeypatch.undo()
+        session.turn("/model careful")
 
         path = transcript.session_path(tmp_path / "project")
         events = [
@@ -315,6 +316,34 @@ class TestModelSwitch:
         assert user_switch["data"]["profile"] == "careful"
         assert user_switch["data"]["previous"] == "fast"
         assert user_switch["data"]["reason"] == "user"
+
+    def test_model_switch_build_failure_leaves_session_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If build_provider fails, the switch must not half-apply (spec #3)."""
+        config = self._make_config(tmp_path)
+        session, _ = self._make_session(tmp_path, config, profile_name="fast")
+        original_provider = session.provider
+
+        def boom(_profile: ModelProfile) -> tuple[Provider, list[str]]:
+            raise RuntimeError("provider construction failed")
+
+        monkeypatch.setattr("moca.session.build_provider", boom)
+
+        with pytest.raises(RuntimeError, match="provider construction failed"):
+            session.turn("/model careful")
+
+        # Nothing mutated: still on 'fast', old provider, no model_switch appended.
+        assert session.profile.name == "fast"
+        assert session.provider is original_provider
+        path = transcript.session_path(tmp_path / "project")
+        events = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        switches = [e for e in events if e["type"] == "model_switch"]
+        assert len(switches) == 1  # only the startup event
 
     def test_turn_sets_context_used_from_last_step_input_tokens(self, tmp_path: Path) -> None:
         """context_used tracks the transcript size the next Step sends (UC7)."""
@@ -348,14 +377,23 @@ class TestModelSwitch:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         config = self._make_config(tmp_path)
+        # Plant two skills so "loaded skills preserved" is a real assertion.
+        skills_dir = tmp_path / "project" / ".moca" / "skills"
+        for name in ("alpha", "beta"):
+            d = skills_dir / name
+            d.mkdir(parents=True)
+            skill_md = f"---\nname: {name}\ndescription: {name} skill\n---\nbody\n"
+            (d / "SKILL.md").write_text(skill_md)
         session, _ = self._make_session(tmp_path, config, profile_name="fast")
+        assert set(session.skills) == {"alpha", "beta"}
+        skills_before = session.skills
+        skill_bodies_before = {n: s.body for n, s in session.skills.items()}
 
         session.turn("hello")
         assert session.history == [
             {"role": "user", "content": "hello"},
             {"role": "assistant", "content": "reply"},
         ]
-        assert len(session.skills) >= 0  # skills registry preserved
 
         new_provider = FakeProvider(
             scripts=[[TextDelta(text="after switch"), Done(stop_reason="end_turn")]]
@@ -363,6 +401,9 @@ class TestModelSwitch:
         monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
         session.turn("/model careful")
         assert session.profile.name == "careful"
+        # The Skill Registry is the same object, unchanged, after the switch.
+        assert session.skills is skills_before
+        assert {n: s.body for n, s in session.skills.items()} == skill_bodies_before
         # History preserved across the switch.
         session.turn("again")
         last = session.history[-1]
@@ -406,40 +447,40 @@ class TestModelSwitch:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """UC7: switching works against two distinct OpenAI-compatible base URLs
-        with no code change between them (zai and deepseek)."""
+        with no code change between them (z.ai and deepseek).
+
+        This exercises the *real* build_provider + OpenAICompatibleProvider
+        for both profiles (no monkeypatch): the seam is real because both
+        distinct endpoints resolve to the same adapter, differing only in
+        base_url. No network call is made — we only inspect the client.
+        """
+        from moca.provider import OpenAICompatibleProvider
+        from moca.session import build_provider
+
         config = self._make_config(tmp_path)
+        # Ensure the keys resolve so no 'missing key' warning muddies the check.
+        monkeypatch.setenv("ZAI_API_KEY", "test-zai-key")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "test-deepseek-key")
+
+        fast_provider, _ = build_provider(config.profiles["fast"])
+        deepseek_provider, _ = build_provider(config.profiles["careful"])
+
+        # Same wire format (one adapter), two distinct endpoints.
+        assert isinstance(fast_provider, OpenAICompatibleProvider)
+        assert isinstance(deepseek_provider, OpenAICompatibleProvider)
+        assert type(fast_provider) is type(deepseek_provider)
+        assert fast_provider.base_url == "https://api.z.ai/api/paas/v4"
+        assert deepseek_provider.base_url == "https://api.deepseek.com/v1"
+
+        # And the switch path actually swaps the session's provider between them.
         session, _ = self._make_session(tmp_path, config, profile_name="careful")
-
-        providers: dict[str, FakeProvider] = {}
-        built: list[str] = []
-
-        def fake_build(profile: ModelProfile) -> tuple[Provider, list[str]]:
-            built.append(profile.name)
-            prov = providers.setdefault(
-                profile.name,
-                FakeProvider(
-                    scripts=[
-                        [
-                            TextDelta(text=f"reply from {profile.name}"),
-                            Done(stop_reason="end_turn"),
-                        ]
-                    ]
-                ),
-            )
-            return prov, []
-
-        monkeypatch.setattr("moca.session.build_provider", fake_build)
-
-        # careful -> z.ai base URL (a distinct OpenAI-compatible endpoint).
         session.turn("/model fast")
+        assert isinstance(session.provider, OpenAICompatibleProvider)
+        assert session.provider.base_url == "https://api.z.ai/api/paas/v4"
         assert session.profile.base_url == "https://api.z.ai/api/paas/v4"
-        reply_fast = session.turn("ping fast")
-        assert reply_fast == "reply from fast"
-        # fast -> deepseek base URL, no code change between them.
         session.turn("/model careful")
+        assert isinstance(session.provider, OpenAICompatibleProvider)
+        assert session.provider.base_url == "https://api.deepseek.com/v1"
         assert session.profile.base_url == "https://api.deepseek.com/v1"
-        reply_careful = session.turn("ping careful")
-        assert reply_careful == "reply from careful"
 
-        assert built == ["fast", "careful"]
         # Both profiles reachable through the same switch path (no code change).

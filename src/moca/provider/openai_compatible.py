@@ -57,8 +57,11 @@ class OpenAICompatibleProvider:
         headers = {"Accept": "text/event-stream"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        # The endpoint this provider talks to (public for diagnostics / model
+        # switching: two profiles on different base URLs must differ here).
+        self.base_url = base_url.rstrip("/")
         self._client = httpx.Client(
-            base_url=base_url.rstrip("/"),
+            base_url=self.base_url,
             headers=headers,
             timeout=timeout,
             transport=transport,

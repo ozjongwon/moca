@@ -31,12 +31,17 @@ from moca.provider import (
     Provider,
     ProviderEvent,
     TextDelta,
+    Usage,
 )
 from moca.safety import SafetyPolicy
 from moca.skills import Skill, build_registry, describe, invoke
 from moca.tools import create_default_tools
 
 _BASE_SYSTEM_PROMPT = "You are moca, a lightweight skills-first coding agent."
+
+# Harness-level slash commands resolved before the Skill Registry
+# (ARCHITECTURE.md session module). Currently only /model (UC7).
+_HARNESS_COMMANDS: frozenset[str] = frozenset({"model"})
 
 # The zero-network smoke profile: `provider: fake` in config.yaml.
 _FAKE_SCRIPT: list[ProviderEvent] = [
@@ -78,6 +83,16 @@ def _resolve_skill_dirs(dirs: list[str], project_dir: Path) -> list[str]:
             p = project_dir / p
         resolved.append(str(p))
     return resolved
+
+
+def _context_used_after(steps_usage: list[Usage]) -> int:
+    """The transcript size the next Step will send: the last Step's input tokens.
+
+    ``input_tokens`` is the full re-sent context on the final Step, so it is
+    the figure the /model smaller-context warning (UC7) compares against a new
+    profile's window. 0 when no Steps produced usage.
+    """
+    return steps_usage[-1].input_tokens if steps_usage else 0
 
 
 class Session:
@@ -271,7 +286,7 @@ class Session:
         # Track the transcript size the next Step will send: the input tokens
         # of the last Step (the full context re-sent), which is what the /model
         # smaller-context warning (UC7) compares against a new window.
-        self.context_used = result.steps_usage[-1].input_tokens if result.steps_usage else 0
+        self.context_used = _context_used_after(result.steps_usage)
         return reply
 
     def _run_skill_turn(
@@ -352,7 +367,7 @@ class Session:
             ),
             self.project_dir,
         )
-        self.context_used = result.steps_usage[-1].input_tokens if result.steps_usage else 0
+        self.context_used = _context_used_after(result.steps_usage)
         return reply
 
     def _run_slash_command(
@@ -367,6 +382,12 @@ class Session:
         profile name, switches the Active Profile, appends ``model_switch``,
         and preserves the transcript and loaded skills (UC7). Everything else
         starting with ``/`` routes to Skill invocation (UC5).
+
+        Precedence: harness-level names (currently only ``model``) are resolved
+        *before* the Skill Registry, as ARCHITECTURE.md's ``session`` module
+        requires ("handles slash commands that are harness-level (/model ...)").
+        A Skill literally named ``model`` would therefore be shadowed; the
+        reserved names are a fixed, documented set, so this is intentional.
         """
         rest = stripped[1:].strip()
         if not rest:
@@ -374,8 +395,8 @@ class Session:
 
         name, _, args = rest.partition(" ")
 
-        # Harness-level slash commands. ``/model`` switches the Active Profile.
-        if name == "model":
+        # Harness-level slash commands (ARCHITECTURE.md session module).
+        if name in _HARNESS_COMMANDS:
             return self._handle_model_switch(args.strip())
 
         return self._run_skill_turn(stripped, on_event=on_event, on_approval=on_approval)
@@ -423,11 +444,16 @@ class Session:
                 f"resuming in a fresh session."
             )
 
-        # Switch the Active Profile and rebuild its Provider. History,
-        # transcript, and loaded skills are preserved (UC7).
+        # Build the new Provider *before* mutating session state: if
+        # build_provider raised, the Session would otherwise be left on the
+        # new profile with the old Provider and no model_switch recorded.
+        new_provider, warnings = build_provider(new_profile)
+
+        # Switch the Active Profile. History, transcript, and loaded skills
+        # are preserved (UC7).
         previous_name = self.profile.name
         self.profile = new_profile
-        self.provider, warnings = build_provider(new_profile)
+        self.provider = new_provider
         transcript.append(
             transcript.Event(
                 type=transcript.MODEL_SWITCH,
