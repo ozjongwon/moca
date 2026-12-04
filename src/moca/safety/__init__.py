@@ -27,12 +27,15 @@ DENY = "deny"
 DEFAULT_ALLOWED_TOOLS = frozenset({"read", "glob", "grep"})
 DEFAULT_DENIED_TOOLS: frozenset[str] = frozenset()
 # Bash commands that are always denied (BRIEF UC4, extendable via config).
+# Defaults cover force-push, reset --hard, clean, branch -D, rm -rf (root).
 DEFAULT_DENY_COMMANDS: frozenset[str] = frozenset(
     {
         "rm -rf /",
         "sudo *",
         "git push --force*",
         "git reset --hard*",
+        "git clean*",
+        "git branch -D*",
     }
 )
 
