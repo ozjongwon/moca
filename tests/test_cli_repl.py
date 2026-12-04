@@ -85,3 +85,49 @@ def test_repl_without_any_profiles_exits_nonzero(
 
     assert result.exit_code == 1
     assert "No Model Profiles configured" in result.output
+
+
+def test_one_shot_aborts_nonzero_on_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / ".moca").mkdir(parents=True)
+    project = tmp_path / "project"
+    (project / ".moca").mkdir(parents=True)
+    (project / ".moca" / "config.yaml").write_text(
+        "profiles:\n  dev:\n    provider: fake\n"
+        "    model: fake-model\n"
+        "default_profile: dev\n"
+        "safety:\n  allow: [read, glob, grep]\n"
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(project)
+
+    # A provider that asks for a write (Safety Policy defaults write→ask),
+    # which one-shot must auto-reject and exit non-zero.
+    from moca.provider import Done, FakeProvider, ToolCall
+
+    provider = FakeProvider(
+        scripts=[
+            [
+                ToolCall(
+                    id="t1",
+                    name="write",
+                    arguments='{"path": "new.txt", "content": "hello"}',
+                )
+            ],
+            [Done(stop_reason="end_turn")],
+        ]
+    )
+
+    import moca.cli as cli_mod
+
+    original = cli_mod.build_provider
+    cli_mod.build_provider = lambda profile: (provider, [])  # type: ignore[assignment]
+    try:
+        result = CliRunner().invoke(app, ["--one-shot"], input="anything\n")
+    finally:
+        cli_mod.build_provider = original
+
+    assert result.exit_code == 1, result.output
+    assert "one-shot: auto-rejecting" in result.output

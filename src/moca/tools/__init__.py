@@ -385,15 +385,16 @@ def _make_edit(project_dir: Path) -> Tool:
 def _unified_diff(path: str, current: str, updated: str) -> str:
     """Build a unified diff between current and updated file content.
 
-    The diff header uses ``/dev/null`` for nonexistent files (create) so the
-    CLI can render it verbatim for Approval.
+    New files (no current content) use ``/dev/null`` as the ``a/`` side, so
+    the diff header is a standard create-file diff.
     """
     from_current = current.splitlines(keepends=True)
     to_updated = updated.splitlines(keepends=True)
+    fromfile = f"a/{path}" if current else "/dev/null"
     diff = difflib.unified_diff(
         from_current,
         to_updated,
-        fromfile=f"a/{path}",
+        fromfile=fromfile,
         tofile=f"b/{path}",
         lineterm="",
     )

@@ -116,7 +116,9 @@ def _repl(resume: bool = False, profile_name: str | None = None, one_shot: bool 
 
 
 def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bool:
-    """Stream one turn; returns True if the turn completed, False if aborted."""
+    """Stream one turn; returns False if one-shot auto-rejected an Approval."""
+
+    rejected = False
 
     def render(event: LoopEvent) -> None:
         if isinstance(event, ToolCall):
@@ -136,6 +138,8 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
         console.print(event.diff or "(no changes)")
         if one_shot:
             console.print("\n[red]one-shot: auto-rejecting (would pause unattended)[/red]")
+            nonlocal rejected
+            rejected = True
             return False
         answer = console.input("\n[bold cyan]approve? (y/N) [/bold cyan]")
         return answer.strip().lower() in {"y", "yes"}
@@ -147,7 +151,7 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
         console.print(f"\n[red]provider error: {exc}[/red]")
         return False
     console.print()
-    return True
+    return not rejected
 
 
 def _default_profile(config: Config) -> ModelProfile | None:
