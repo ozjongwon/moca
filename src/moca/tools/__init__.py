@@ -518,6 +518,11 @@ def _make_skill(skills: dict[str, Skill]) -> Tool:
             suggestions = difflib.get_close_matches(name, list(skills.keys()), n=4, cutoff=0.3)
             hint = f"\n  Did you mean: {', '.join(suggestions)}?" if suggestions else ""
             return f"error: unknown skill '{name}'{hint}"
+        if skill.disable_model_invocation:
+            return (
+                f"error: skill '{name}' is not available to the model "
+                f"(disable-model-invocation is set). Invoke it with /{name} instead."
+            )
         return f"# Skill: {skill.name}\n\n{skill.description}\n\n---\n\n{skill.body}"
 
     return Tool(

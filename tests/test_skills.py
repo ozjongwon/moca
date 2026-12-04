@@ -332,6 +332,31 @@ def test_skill_tool_unknown_name_lists_close_matches(tmp_path: Path) -> None:
     assert "Did you mean: tdd" in result
 
 
+def test_skill_tool_refuses_disable_model_invocation_skill(tmp_path: Path) -> None:
+    """UC6: skills flagged disable-model-invocation are user-invoked only — the
+    model must not be able to load them via the `skill` Tool."""
+    from moca.tools import ToolContext, create_default_tools
+
+    registry = create_default_tools(
+        tmp_path,
+        skills={
+            "tdd": Skill(
+                name="tdd",
+                description="TDD",
+                disable_model_invocation=True,
+                argument_hint=None,
+                path=Path("x"),
+                body="body",
+            )
+        },
+    )
+    skill_tool = registry["skill"]
+    result = skill_tool.run({"name": "tdd"}, ToolContext(project_dir=tmp_path))
+    assert "not available to the model" in result
+    assert "disable-model-invocation" in result
+    assert "/tdd" in result
+
+
 def test_config_skills_dirs_parse_from_yaml(tmp_path: Path) -> None:
     from moca.config import load_config
 
