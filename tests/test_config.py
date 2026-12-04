@@ -224,14 +224,38 @@ profiles:
 default_profile: fast
 safety:
   allow: [read, write]
-  deny: [bash]
+  ask: [edit]
+  deny_commands: ["rm -rf /"]
+  extra_deny_patterns: ["sudo *"]
 
 """,
         )
         ctx = ToolContext(project_dir=".")
         cfg = load_config(tmp_path / "project", home=tmp_path / "home")
         assert cfg.safety.decide(ToolCall(id="t1", name="write", arguments="{}"), ctx) == "allow"
-        assert cfg.safety.decide(ToolCall(id="t1", name="bash", arguments="{}"), ctx) == "deny"
+        assert cfg.safety.decide(ToolCall(id="t1", name="edit", arguments="{}"), ctx) == "ask"
+        assert (
+            cfg.safety.decide(
+                ToolCall(
+                    id="t1",
+                    name="bash",
+                    arguments='{"command": "rm -rf /tmp/x"}',
+                ),
+                ctx,
+            )
+            == "deny"
+        )
+        assert (
+            cfg.safety.decide(
+                ToolCall(
+                    id="t1",
+                    name="bash",
+                    arguments='{"command": "sudo rm -rf /tmp/x"}',
+                ),
+                ctx,
+            )
+            == "deny"
+        )
 
     def test_safety_path_rules(self, tmp_path: Path) -> None:
         write(

@@ -14,7 +14,7 @@ from typing import cast
 
 import yaml
 
-from moca.safety import DEFAULT_ALLOWED_TOOLS, SafetyPolicy
+from moca.safety import DEFAULT_ALLOWED_TOOLS, DEFAULT_DENY_COMMANDS, SafetyPolicy
 
 
 class ConfigError(Exception):
@@ -100,20 +100,32 @@ def _build_safety(project: dict[str, object], user: dict[str, object]) -> Safety
     allowed_raw = safety.get("allow")
     if allowed_raw is None:
         allowed_raw = list(DEFAULT_ALLOWED_TOOLS)
-    denied_raw = safety.get("deny")
-    if denied_raw is None:
-        denied_raw = []
+    ask_raw = safety.get("ask", [])
+    denied_raw = safety.get("deny", [])
+    deny_commands_raw = safety.get("deny_commands", [])
+    extra_deny_raw = safety.get("extra_deny_patterns", [])
     path_rules_raw = safety.get("path_rules", {})
 
     if not isinstance(allowed_raw, list):
         raise ConfigError("safety.allow must be a list")
+    if not isinstance(ask_raw, list):
+        raise ConfigError("safety.ask must be a list")
     if not isinstance(denied_raw, list):
         raise ConfigError("safety.deny must be a list")
+    if not isinstance(deny_commands_raw, list):
+        raise ConfigError("safety.deny_commands must be a list")
+    if not isinstance(extra_deny_raw, list):
+        raise ConfigError("safety.extra_deny_patterns must be a list")
     if not isinstance(path_rules_raw, dict):
         raise ConfigError("safety.path_rules must be a mapping")
 
     allowed_tools = frozenset(str(t) for t in cast(list[object], allowed_raw))
+    ask_tools = frozenset(str(t) for t in cast(list[object], ask_raw))
     denied_tools = frozenset(str(t) for t in cast(list[object], denied_raw))
+
+    deny_commands: set[str] = set(DEFAULT_DENY_COMMANDS)
+    deny_commands.update(str(c) for c in cast(list[object], deny_commands_raw))
+    deny_commands.update(str(c) for c in cast(list[object], extra_deny_raw))
 
     path_rules: dict[str, dict[str, list[str]]] = {}
     for tool_name, rules in cast(dict[str, object], path_rules_raw).items():
@@ -131,7 +143,9 @@ def _build_safety(project: dict[str, object], user: dict[str, object]) -> Safety
 
     return SafetyPolicy(
         allowed_tools=allowed_tools,
+        ask_tools=ask_tools,
         denied_tools=denied_tools,
+        deny_commands=frozenset(deny_commands),
         path_rules=path_rules,
     )
 
