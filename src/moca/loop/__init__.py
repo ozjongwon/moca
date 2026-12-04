@@ -61,7 +61,17 @@ class ApprovalEvent:
     approved: bool = False
 
 
-LoopEvent = StepStart | StepEnd | ToolStart | ToolResultEvent | TextDelta | ApprovalEvent
+@dataclass(frozen=True)
+class GuardrailEvent:
+    """A guardrail signal emitted by the loop (failure-loop or context budget)."""
+
+    kind: str  # "failure_warn" | "failure_stop" | "context_warn" | "context_stop"
+    message: str
+
+
+LoopEvent = (
+    StepStart | StepEnd | ToolStart | ToolResultEvent | TextDelta | ApprovalEvent | GuardrailEvent
+)
 
 
 @dataclass
@@ -69,6 +79,8 @@ class TurnResult:
     reply: str
     steps: int
     stopped_at_cap: bool = False
+    stopped_by_guardrail: bool = False
+    guardrail_message: str | None = None
     steps_usage: list[Usage] = field(default_factory=list[Usage])
 
 
@@ -114,11 +126,25 @@ def run_turn(
     on_event: Callable[[LoopEvent], None] | None = None,
     on_approval: Callable[[ApprovalEvent], bool] | None = None,
     project_dir: Path | None = None,
+    *,
+    failure_warn: int = 3,
+    failure_stop: int = 6,
+    context_warn_pct: int = 80,
+    context_window: int | None = None,
 ) -> TurnResult:
     """Run one Turn to completion. Returns the reply text and step count.
 
     Raises StepFailure when the provider stream breaks mid-turn; the caller
     (Session) decides what to persist.
+
+    Guardrails (both append a ``GuardrailEvent`` to the transcript via
+    ``on_event``):
+      * Failure-loop: count consecutive tool failures (tool results that are
+        errors). Inject a warning into context at ``failure_warn`` and
+        hard-stop the session at ``failure_stop``.
+      * Context budget: track usage from provider usage events; print a
+        warning at ``context_warn_pct`` of the Active Profile's window and
+        stop gracefully when exceeded.
     """
 
     def _noop(event: LoopEvent) -> None:
@@ -132,8 +158,15 @@ def run_turn(
     reply_chunks: list[str] = []
     steps = 0
     stopped_at_cap = False
+    stopped_by_guardrail = False
     result_usage: list[Usage] = []
     tool_ctx = ToolContext(project_dir=project_dir or Path("."))
+    # Guardrail state (reset per Turn).
+    consecutive_failures = 0
+    failure_warned = False
+    context_used = 0  # total input+output tokens used so far this turn
+    context_warned = False
+    guardrail_fired: GuardrailEvent | None = None
 
     while True:
         if steps >= max_steps:
@@ -179,6 +212,32 @@ def run_turn(
             # Per-Step token usage is always recorded; default to zero usage
             # when the provider emitted no usage chunk.
             result_usage.append(Usage(input_tokens=0, output_tokens=0))
+        effective_usage = result_usage[-1]
+        # Context-budget guardrail: track usage from provider usage events.
+        context_used += effective_usage.input_tokens + effective_usage.output_tokens
+        if context_window is not None and context_window > 0:
+            pct = (context_used / context_window) * 100
+            if pct >= context_warn_pct:
+                if not context_warned:
+                    context_warned = True
+                    msg = (
+                        f"[moca] context budget warning: {context_used}/{context_window} "
+                        f"tokens used ({pct:.0f}% of the Active Profile's window). "
+                        "Consider resuming in a fresh session."
+                    )
+                    emit(GuardrailEvent(kind="context_warn", message=msg))
+                if pct >= 100:
+                    # Graceful stop — not a mid-Step API truncation failure.
+                    stopped_by_guardrail = True
+                    guardrail_fired = GuardrailEvent(
+                        kind="context_stop",
+                        message=(
+                            "[moca] context budget exceeded — stopping gracefully. "
+                            "Resume in a fresh session to continue."
+                        ),
+                    )
+                    emit(guardrail_fired)
+                    break
         if not pending_calls:
             emit(StepEnd(step=steps))
             break
@@ -195,8 +254,7 @@ def run_turn(
                 is_error = True
                 emit(ToolResultEvent(name=call.name, result=result_text, is_error=True))
                 messages.append(_tool_message(call.id, result_text))
-                continue
-            if decision == ASK:
+            elif decision == ASK:
                 # Request Approval: show a diff preview, then apply or reject.
                 # Nothing is written before Approval unless the policy allows.
                 diff = _preview(tools, call.name, args, tool_ctx)
@@ -217,18 +275,58 @@ def run_turn(
                     is_error = True
                     emit(ToolResultEvent(name=call.name, result=result_text, is_error=True))
                     messages.append(_tool_message(call.id, result_text))
-                    continue
-            result_text = tools.dispatch(call.name, args, tool_ctx)
-            is_error = result_text.startswith("error: ")
-            emit(ToolResultEvent(name=call.name, result=result_text, is_error=is_error))
-            messages.append(_tool_message(call.id, result_text))
+                else:
+                    result_text = tools.dispatch(call.name, args, tool_ctx)
+                    is_error = result_text.startswith("error: ")
+                    emit(ToolResultEvent(name=call.name, result=result_text, is_error=is_error))
+                    messages.append(_tool_message(call.id, result_text))
+            else:
+                result_text = tools.dispatch(call.name, args, tool_ctx)
+                is_error = result_text.startswith("error: ")
+                emit(ToolResultEvent(name=call.name, result=result_text, is_error=is_error))
+                messages.append(_tool_message(call.id, result_text))
+
+            # Failure-loop guardrail: count consecutive tool failures. A tool
+            # result that is an error (DENY, user rejection, or a tool-run
+            # error) increments the count; any non-error result resets it.
+            if is_error:
+                consecutive_failures += 1
+            else:
+                consecutive_failures = 0
+            if consecutive_failures >= failure_warn and not failure_warned:
+                # Inject a warning the model can see, so it can self-correct.
+                failure_warned = True
+                warn_msg = (
+                    f"[moca] warning: {consecutive_failures} consecutive tool failures. "
+                    "Try a different approach before continuing."
+                )
+                messages.append({"role": "user", "content": warn_msg})
+                emit(GuardrailEvent(kind="failure_warn", message=warn_msg))
+            if consecutive_failures >= failure_stop:
+                # Hard-stop: runaway sessions end visibly instead of burning tokens.
+                stopped_by_guardrail = True
+                guardrail_fired = GuardrailEvent(
+                    kind="failure_stop",
+                    message=(
+                        f"[moca] {consecutive_failures} consecutive tool failures — "
+                        "hard-stopping this turn. Take a fresh look at the task."
+                    ),
+                )
+                emit(guardrail_fired)
+                break
 
         emit(StepEnd(step=steps))
+        # A hard-stop (failure_stop or context_stop) ends the whole turn —
+        # break out of the while loop (the inner ``for`` already broke).
+        if guardrail_fired is not None and guardrail_fired.kind.endswith("_stop"):
+            break
 
     return TurnResult(
         reply="".join(reply_chunks),
         steps=steps,
         stopped_at_cap=stopped_at_cap,
+        stopped_by_guardrail=stopped_by_guardrail,
+        guardrail_message=guardrail_fired.message if guardrail_fired else None,
         steps_usage=result_usage,
     )
 

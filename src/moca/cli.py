@@ -12,6 +12,7 @@ from moca import __version__, transcript
 from moca.config import Config, ConfigError, ModelProfile, load_config
 from moca.loop import (
     ApprovalEvent,
+    GuardrailEvent,
     LoopEvent,
     ToolCall,
     ToolResultEvent,
@@ -133,6 +134,10 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
                 console.print(f"[dim]tool result: {event.name}[/dim]")
         elif isinstance(event, TextDelta):
             console.print(event.text, end="")
+        elif isinstance(event, GuardrailEvent):
+            # Guardrail signals are shown to the user; failure_warn is a
+            # hint the model can see too, context_stop ends the turn.
+            console.print(f"\n[red]{event.message}[/red]")
 
     def approve(event: ApprovalEvent) -> bool:
         """Render the command or diff and ask the user to approve or reject."""

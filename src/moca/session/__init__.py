@@ -17,6 +17,7 @@ from moca.config import Limits, ModelProfile, resolve_api_key
 from moca.context import collect
 from moca.loop import (
     ApprovalEvent,
+    GuardrailEvent,
     LoopEvent,
     StepFailure,
     ToolResultEvent,
@@ -167,6 +168,17 @@ class Session:
                     ),
                     self.project_dir,
                 )
+            elif isinstance(event, GuardrailEvent):
+                transcript.append(
+                    transcript.Event(
+                        type=transcript.GUARDRAIL,
+                        data={
+                            "kind": event.kind,
+                            "message": event.message,
+                        },
+                    ),
+                    self.project_dir,
+                )
 
         self.history.append({"role": "user", "content": user_text})
         try:
@@ -182,6 +194,10 @@ class Session:
                 on_event=emit,
                 on_approval=on_approval,
                 project_dir=self.project_dir,
+                failure_warn=self.limits.failure_warn,
+                failure_stop=self.limits.failure_stop,
+                context_warn_pct=self.limits.context_warn_pct,
+                context_window=self.profile.context_window,
             )
         except StepFailure as exc:
             # Keep the cli boundary stable: provider stream errors surface as

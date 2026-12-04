@@ -31,6 +31,9 @@ class ModelProfile:
     model: str | None = None
     api_key_env: str | None = None
     parameters: dict[str, object] = field(default_factory=dict[str, object])
+    # Context window (in tokens) for the context-budget guardrail; None means
+    # the guardrail cannot warn on this profile's window.
+    context_window: int | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,13 @@ class Limits:
 
     max_steps: int = 100
     tool_output_chars: int = 20_000
+    # Failure-loop guardrail: warn after this many consecutive tool failures,
+    # hard-stop after this many.
+    failure_warn: int = 3
+    failure_stop: int = 6
+    # Context-budget guardrail: warn when usage crosses this pct of the
+    # Active Profile's context window; stop when exceeded.
+    context_warn_pct: int = 80
 
 
 @dataclass(frozen=True)
@@ -157,18 +167,35 @@ def _build_limits(project: dict[str, object], user: dict[str, object]) -> Limits
     limits = cast(dict[str, object], limits_raw)
     max_steps_raw = limits.get("max_steps", 100)
     tool_output_chars_raw = limits.get("tool_output_chars", 20_000)
+    failure_warn_raw = limits.get("failure_warn", 3)
+    failure_stop_raw = limits.get("failure_stop", 6)
+    context_warn_pct_raw = limits.get("context_warn_pct", 80)
     try:
         max_steps = int(max_steps_raw)  # type: ignore[arg-type]
         tool_output_chars = int(tool_output_chars_raw)  # type: ignore[arg-type]
+        failure_warn = int(failure_warn_raw)  # type: ignore[arg-type]
+        failure_stop = int(failure_stop_raw)  # type: ignore[arg-type]
+        context_warn_pct = int(context_warn_pct_raw)  # type: ignore[arg-type]
     except (TypeError, ValueError) as exc:
         raise ConfigError(
-            f"limits: max_steps and tool_output_chars must be integers ({exc})"
+            "limits: max_steps/tool_output_chars/failure_warn/"
+            f"failure_stop/context_warn_pct must be integers ({exc})"
         ) from exc
     if max_steps < 1:
         raise ConfigError("limits: max_steps must be at least 1")
     if tool_output_chars < 1:
         raise ConfigError("limits: tool_output_chars must be at least 1")
-    return Limits(max_steps=max_steps, tool_output_chars=tool_output_chars)
+    if not (1 <= failure_warn <= failure_stop):
+        raise ConfigError("limits: failure_warn must be >= 1 and <= failure_stop")
+    if not (1 <= context_warn_pct <= 100):
+        raise ConfigError("limits: context_warn_pct must be between 1 and 100")
+    return Limits(
+        max_steps=max_steps,
+        tool_output_chars=tool_output_chars,
+        failure_warn=failure_warn,
+        failure_stop=failure_stop,
+        context_warn_pct=context_warn_pct,
+    )
 
 
 def _read_yaml(path: Path, source: str) -> dict[str, object]:
@@ -208,6 +235,15 @@ def _build_profiles(raw: dict[str, object], source: str) -> dict[str, ModelProfi
         if not isinstance(parameters_raw, dict):
             raise ConfigError(f"{source}: profile '{name}' parameters must be a mapping")
         parameters = cast(dict[str, object], parameters_raw)
+        context_window_raw = profile_raw.get("context_window")
+        context_window: int | None = None
+        if context_window_raw is not None:
+            try:
+                context_window = int(context_window_raw)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"{source}: profile '{name}' context_window must be an integer ({exc})"
+                ) from exc
         profiles[name] = ModelProfile(
             name=name,
             provider=provider,
@@ -215,6 +251,7 @@ def _build_profiles(raw: dict[str, object], source: str) -> dict[str, ModelProfi
             model=str(model) if model else None,
             api_key_env=str(api_key_env) if api_key_env else None,
             parameters=parameters,
+            context_window=context_window,
         )
     return profiles
 

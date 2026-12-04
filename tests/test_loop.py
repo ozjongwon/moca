@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from moca.loop import ApprovalEvent, run_turn
-from moca.provider import Done, FakeProvider, ProviderEvent, TextDelta, ToolCall
+from moca.loop import ApprovalEvent, GuardrailEvent, run_turn
+from moca.provider import Done, FakeProvider, ProviderEvent, TextDelta, ToolCall, Usage
 from moca.safety import ALLOW, SafetyPolicy
 from moca.tools import ToolContext, create_default_tools
 
@@ -35,8 +35,8 @@ def script(*events: ProviderEvent) -> list[ProviderEvent]:
     return list(events)
 
 
-def done() -> Done:
-    return Done(stop_reason="end_turn")
+def done(usage: Usage | None = None) -> Done:
+    return Done(stop_reason="end_turn", usage=usage)
 
 
 def tool_call(id: str, name: str, **args: Any) -> ToolCall:
@@ -397,3 +397,196 @@ class TestApproval:
         assert decided == [True]
         assert result.reply == "written"
         assert (project / "src" / "app.py").read_text() == "value = 42\n"
+
+
+class TestFailureLoopGuardrail:
+    """Consecutive tool failures: warn at 3, hard-stop at 6."""
+
+    def test_warn_at_3_and_hard_stop_at_6(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        provider = FakeProvider(
+            scripts=[
+                script(tool_call(f"t{i}", "write", path="x.txt", content="y"), done())
+                for i in range(1, 7)
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy(denied_tools=frozenset({"write"}))
+        events: list[Any] = []
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=100,
+            on_event=events.append,
+            failure_warn=3,
+            failure_stop=6,
+        )
+        # Hard-stop at 6 consecutive failures.
+        assert result.stopped_by_guardrail
+        assert "6 consecutive tool failures" in (result.guardrail_message or "")
+        guardrail_events = [e for e in events if isinstance(e, GuardrailEvent)]
+        kinds = [e.kind for e in guardrail_events]
+        assert kinds.count("failure_warn") == 1
+        assert kinds.count("failure_stop") == 1
+        # The warning message was injected into context so the model can see it.
+        fourth_request = provider.requests[3]
+        user_turns = [m for m in fourth_request.messages if m["role"] == "user"]
+        assert any("3 consecutive tool failures" in m["content"] for m in user_turns)
+
+    def test_warning_resets_on_success(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        (project / "src").mkdir(exist_ok=True)
+        (project / "src" / "app.py").write_text("value = 41\n")
+        # Step 1: denied write (failure). Step 2: allowed read (success → reset).
+        # Step 3-5: denied writes (1,2,3 → warn at 3). Step 6-8: denied (4,5,6 → stop).
+        provider = FakeProvider(
+            scripts=[
+                script(tool_call("t1", "write", path="x.txt", content="y"), done()),
+                script(tool_call("t2", "read", path="src/app.py"), done()),
+                script(tool_call("t3", "write", path="x.txt", content="y"), done()),
+                script(tool_call("t4", "write", path="x.txt", content="y"), done()),
+                script(tool_call("t5", "write", path="x.txt", content="y"), done()),
+                script(tool_call("t6", "write", path="x.txt", content="y"), done()),
+                script(tool_call("t7", "write", path="x.txt", content="y"), done()),
+                script(tool_call("t8", "write", path="x.txt", content="y"), done()),
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy(denied_tools=frozenset({"write"}))
+        events: list[Any] = []
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=100,
+            on_event=events.append,
+            failure_warn=3,
+            failure_stop=6,
+        )
+        assert result.stopped_by_guardrail
+        guardrail_events = [e for e in events if isinstance(e, GuardrailEvent)]
+        kinds = [e.kind for e in guardrail_events]
+        assert kinds.count("failure_warn") == 1
+        assert kinds.count("failure_stop") == 1
+
+    def test_warn_emits_when_warn_equals_stop(self, tmp_path: Path) -> None:
+        # Config validation permits failure_warn == failure_stop; in that case
+        # the warning must still fire before the stop (not be silently skipped).
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        provider = FakeProvider(
+            scripts=[
+                script(tool_call(f"t{i}", "write", path="x.txt", content="y"), done())
+                for i in range(1, 4)
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        policy = SafetyPolicy(denied_tools=frozenset({"write"}))
+        events: list[Any] = []
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=policy,
+            max_steps=100,
+            on_event=events.append,
+            failure_warn=3,
+            failure_stop=3,
+        )
+        assert result.stopped_by_guardrail
+        guardrail_events = [e for e in events if isinstance(e, GuardrailEvent)]
+        kinds = [e.kind for e in guardrail_events]
+        assert kinds.count("failure_warn") == 1
+        assert kinds.count("failure_stop") == 1
+
+
+class TestContextBudgetGuardrail:
+    """Usage tracked from provider events: warn at 80%, stop at 100%."""
+
+    def test_warn_at_80_and_stop_at_100(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        (project / "src").mkdir(exist_ok=True)
+        (project / "src" / "app.py").write_text("value = 41\n")
+        provider = FakeProvider(
+            scripts=[
+                # Step 1: read tool call + 80 tokens → 80% of 100 → warning.
+                script(
+                    tool_call("t1", "read", path="src/app.py"),
+                    done(usage=Usage(input_tokens=40, output_tokens=40)),
+                ),
+                # Step 2: 60 more tokens → 140 total → 140% → graceful stop.
+                script(done(usage=Usage(input_tokens=30, output_tokens=30))),
+            ]
+        )
+        tools = create_default_tools(project_dir=project)
+        events: list[Any] = []
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=SafetyPolicy(),
+            max_steps=100,
+            on_event=events.append,
+            context_window=100,
+            context_warn_pct=80,
+        )
+        assert result.stopped_by_guardrail
+        assert "context budget exceeded" in (result.guardrail_message or "")
+        guardrail_events = [e for e in events if isinstance(e, GuardrailEvent)]
+        kinds = [e.kind for e in guardrail_events]
+        assert kinds.count("context_warn") == 1
+        assert kinds.count("context_stop") == 1
+        # Criterion 3: the warning message references the threshold and counts.
+        warn_events = [e for e in guardrail_events if e.kind == "context_warn"]
+        assert "80/100" in warn_events[0].message
+        assert "80%" in warn_events[0].message
+        # Criterion 4: graceful stop — the provider is not called a third time
+        # after context is exceeded (no mid-Step API truncation failure).
+        assert len(provider.requests) == 2
+
+    def test_no_context_window_means_no_context_guardrail(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        provider = FakeProvider(
+            scripts=[script(done(usage=Usage(input_tokens=999, output_tokens=999)))]
+        )
+        tools = create_default_tools(project_dir=project)
+        events: list[Any] = []
+        result = run_turn(
+            user_text="q",
+            system="s",
+            history=[],
+            project_dir=project,
+            provider=provider,
+            model=PROFILE_MODEL,
+            tools=tools,
+            safety=SafetyPolicy(),
+            max_steps=100,
+            on_event=events.append,
+            context_window=None,
+        )
+        assert not result.stopped_by_guardrail
+        guardrail_events = [e for e in events if isinstance(e, GuardrailEvent)]
+        assert guardrail_events == []

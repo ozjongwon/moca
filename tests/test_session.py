@@ -120,6 +120,40 @@ def test_config_loads_through_the_real_seam(tmp_path: Path) -> None:
     assert collect(project) == []  # no context files in empty project
 
 
+def test_limits_and_context_window_flow_from_config_into_session(tmp_path: Path) -> None:
+    """Criterion 6: thresholds configurable under limits flow into Session/run_turn."""
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    (home / ".moca").mkdir(parents=True)
+    (home / ".moca" / "config.yaml").write_text(
+        "profiles:\n  real:\n    provider: openai-compatible\n"
+        "    base_url: https://x.example/v1\n    model: m\n"
+        "    context_window: 1000\n"
+        "default_profile: real\n"
+        "limits:\n"
+        "  failure_warn: 2\n"
+        "  failure_stop: 4\n"
+        "  context_warn_pct: 70\n"
+    )
+    cfg = load_config(project, home=home)
+    assert cfg.limits.failure_warn == 2
+    assert cfg.limits.failure_stop == 4
+    assert cfg.limits.context_warn_pct == 70
+    assert cfg.profiles["real"].context_window == 1000
+
+    # Session carries them through to run_turn.
+    session = Session(
+        profile=cfg.profiles["real"],
+        provider=FakeProvider(scripts=[[Done(stop_reason="end_turn")]]),
+        project_dir=project,
+        limits=cfg.limits,
+    )
+    assert session.limits.failure_warn == 2
+    assert session.limits.failure_stop == 4
+    assert session.limits.context_warn_pct == 70
+    assert session.profile.context_window == 1000
+
+
 def test_transcript_approval_records_approved_decision(tmp_path: Path) -> None:
 
     from moca.provider import Done, ToolCall
