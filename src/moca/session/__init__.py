@@ -22,6 +22,7 @@ from moca.loop import (
     StepFailure,
     ToolResultEvent,
     ToolStart,
+    TurnResult,
     run_turn,
 )
 from moca.provider import (
@@ -167,8 +168,13 @@ class Session:
         user_text: str,
         on_event: Callable[[LoopEvent], None] | None = None,
         on_approval: Callable[[ApprovalEvent], bool] | None = None,
-    ) -> str:
+    ) -> TurnResult:
         """Run one Turn: append transcript events, agent loop, stream reply.
+
+        Returns a ``TurnResult`` carrying the reply, step count, guardrail
+        state and per-step token usage so the caller (e.g. the CLI) can render
+        a status line derived from the Transcript / TurnResult rather than
+        recomputing it (ticket #15).
 
         Records a ``user`` event, then every tool call/result as
         ``tool_call``/``tool_result`` events, and finally an ``assistant``
@@ -186,7 +192,12 @@ class Session:
         """
         stripped = user_text.strip()
         if stripped.startswith("/"):
-            return self._run_slash_command(stripped, on_event=on_event, on_approval=on_approval)
+            result = self._run_slash_command(stripped, on_event=on_event, on_approval=on_approval)
+            # Harness commands (/model, /transcript) return a plain string;
+            # wrap it so every path yields a TurnResult.
+            if isinstance(result, str):
+                return TurnResult(reply=result, steps=0)
+            return result
 
         transcript.append(
             transcript.Event(type=transcript.USER, data={"content": user_text}),
@@ -340,14 +351,14 @@ class Session:
         # of the last Step (the full context re-sent), which is what the /model
         # smaller-context warning (UC7) compares against a new window.
         self.context_used = _context_used_after(result.steps_usage)
-        return reply
+        return result
 
     def _run_skill_turn(
         self,
         user_text: str,
         on_event: Callable[[LoopEvent], None] | None = None,
         on_approval: Callable[[ApprovalEvent], bool] | None = None,
-    ) -> str:
+    ) -> TurnResult:
         """Run a ``/name args`` turn as a Skill Load (UC5).
 
         The Skill body plus the args become the turn text; a ``skill_load``
@@ -358,12 +369,12 @@ class Session:
         # Strip the leading slash; everything after the name is the args.
         rest = user_text[1:].strip()
         if not rest:
-            return "error: empty skill invocation — use /<name> [args]"
+            return TurnResult(reply="error: empty skill invocation — use /<name> [args]", steps=0)
         name, _, args = rest.partition(" ")
         try:
             turn_text = invoke(self.skills, name, args)
         except KeyError as exc:
-            return str(exc)
+            return TurnResult(reply=str(exc), steps=0)
 
         transcript.append(
             transcript.Event(
@@ -421,14 +432,14 @@ class Session:
             self.project_dir,
         )
         self.context_used = _context_used_after(result.steps_usage)
-        return reply
+        return result
 
     def _run_slash_command(
         self,
         stripped: str,
         on_event: Callable[[LoopEvent], None] | None = None,
         on_approval: Callable[[ApprovalEvent], bool] | None = None,
-    ) -> str:
+    ) -> str | TurnResult:
         """Dispatch a ``/command args`` line to harness slash commands or skills.
 
         ``/model <profile>`` is a harness-level slash command: it validates the

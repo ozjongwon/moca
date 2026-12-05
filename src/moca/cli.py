@@ -16,6 +16,7 @@ from moca.loop import (
     LoopEvent,
     ToolCall,
     ToolResultEvent,
+    TurnResult,
 )
 from moca.provider import ProviderStreamError, TextDelta
 from moca.session import Session, build_provider
@@ -130,7 +131,11 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
 
     stripped = user_text.strip()
 
+    console.print("[bold green]moca> [/bold green]", end="")
+    guardrail_state: str | None = None  # last guardrail kind this turn
+
     def render(event: LoopEvent) -> None:
+        nonlocal guardrail_state
         if isinstance(event, ToolCall):
             console.print(f"[dim]tool: {event.name}({event.arguments})[/dim]")
         elif isinstance(event, ToolResultEvent):
@@ -147,6 +152,7 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
             # Guardrail signals are shown to the user; failure_warn is a
             # hint the model can see too, context_stop ends the turn.
             console.print(f"\n[red]{event.message}[/red]")
+            guardrail_state = event.kind
 
     def approve(event: ApprovalEvent) -> bool:
         """Render the command or diff and ask the user to approve or reject."""
@@ -182,7 +188,6 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
         answer = console.input("\n[bold cyan]approve? (y/N) — Enter rejects [/bold cyan]")
         return answer.strip().lower() in {"y", "yes"}
 
-    console.print("[bold green]moca> [/bold green]", end="")
     try:
         result = session.turn(user_text, on_event=render, on_approval=approve)
     except ProviderStreamError as exc:
@@ -195,8 +200,45 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
     # so they must not be printed again here.
     command, _, _ = stripped[1:].partition(" ")
     if command in {"model", "transcript"}:
-        console.print(result)
+        console.print(result.reply)
+    # Per-turn status line: session stats derived from the Transcript /
+    # TurnResult (ticket #15). Skipped for harness commands whose reply was
+    # already printed, and for one-shot auto-rejections (turn ended early).
+    if command not in {"model", "transcript"} and not rejected:
+        console.print(_status_line(session, result, guardrail_state))
     return not rejected
+
+
+def _status_line(session: Session, result: TurnResult, guardrail_state: str | None = None) -> str:
+    """Render per-turn session stats (ticket #15).
+
+    Everything here is derivable from the TurnResult + session state, never
+    recomputed: step count, input+output tokens this turn, Active Profile, and
+    guardrail state when active (failure count / context pct).
+    """
+    total_input = sum(u.input_tokens for u in result.steps_usage)
+    total_output = sum(u.output_tokens for u in result.steps_usage)
+    parts: list[str] = [
+        f"steps={result.steps}",
+        f"tokens={total_input}+{total_output}",
+        f"profile={session.profile.name}",
+    ]
+    # Guardrail state only surfaces when it fired this turn.
+    if guardrail_state:
+        parts.append(f"guardrail={guardrail_state}")
+    elif result.stopped_at_cap:
+        parts.append("guardrail=step_cap")
+    if (
+        session.profile.context_window
+        and session.context_used
+        and session.profile.context_window > 0
+    ):
+        pct = (session.context_used / session.profile.context_window) * 100
+        context_part = (
+            f"context={session.context_used}/{session.profile.context_window} ({pct:.0f}%)"
+        )
+        parts.append(context_part)
+    return "[dim]" + "  ".join(parts) + "[/dim]"
 
 
 def _default_profile(config: Config) -> ModelProfile | None:

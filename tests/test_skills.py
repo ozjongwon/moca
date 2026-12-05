@@ -216,7 +216,7 @@ def test_skill_load_records_in_transcript(tmp_path: Path) -> None:
         skills_dirs=[abs_skills],
     )
     reply = session.turn("/tdd fix login bug")
-    assert reply == "skill ran"
+    assert reply.reply == "skill ran"
 
     events = [
         line
@@ -248,8 +248,8 @@ def test_unknown_slash_skill_returns_helpful_error(tmp_path: Path) -> None:
         skills_dirs=[abs_skills],
     )
     reply = session.turn("/nope-skill")
-    assert "unknown skill" in reply
-    assert "Did you mean" in reply
+    assert "unknown skill" in reply.reply
+    assert "Did you mean" in reply.reply
 
 
 def test_session_banner_shows_discovered_count(tmp_path: Path) -> None:
@@ -538,7 +538,7 @@ def test_fake_provider_self_directed_skill_load(tmp_path: Path) -> None:
 
     reply = session.turn("implement login with tests", on_approval=on_approval)
 
-    assert reply == "Loaded TDD — will proceed red-green."
+    assert reply.reply == "Loaded TDD — will proceed red-green."
     assert approved == [True]
 
     events = [

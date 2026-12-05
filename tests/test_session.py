@@ -57,7 +57,7 @@ def test_turn_streams_text_and_builds_history(tmp_path: Path) -> None:
         ],
     )
     reply = session.turn("hi")
-    assert reply == "Hello!"
+    assert reply.reply == "Hello!"
     assert session.history == [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hello!"},
@@ -119,7 +119,7 @@ def test_tool_call_events_reach_on_event(tmp_path: Path) -> None:
     assert "ToolStart" in seen
     assert "ToolResultEvent" in seen
     assert "StepEnd" in seen
-    assert reply == ""  # no assistant text; the tool result feeds a further step
+    assert reply.reply == ""  # no assistant text; the tool result feeds a further step
 
 
 def test_config_loads_through_the_real_seam(tmp_path: Path) -> None:
@@ -293,11 +293,11 @@ class TestModelSwitch:
 
         result = session.turn("/model careful")
 
-        assert "switched to profile 'careful'" in result
+        assert "switched to profile 'careful'" in result.reply
         assert session.profile.name == "careful"
         # Transcript/append preserved: history carries over to the next step.
         reply = session.turn("ask something")
-        assert reply == "switched reply"
+        assert reply.reply == "switched reply"
 
     def test_model_switch_appends_model_switch_event(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -374,8 +374,8 @@ class TestModelSwitch:
 
         result = session.turn("/model ghost")
 
-        assert "error: unknown profile 'ghost'" in result
-        assert "Known profiles: careful, fast" in result
+        assert "error: unknown profile 'ghost'" in result.reply
+        assert "Known profiles: careful, fast" in result.reply
         # Profile unchanged.
         assert session.profile.name == "fast"
 
@@ -429,9 +429,9 @@ class TestModelSwitch:
         monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
         result = session.turn("/model careful")
 
-        assert "warning" in result.lower()
-        assert "1000" in result  # context window
-        assert "1500" in result  # current usage
+        assert "warning" in result.reply.lower()
+        assert "1000" in result.reply  # context window
+        assert "1500" in result.reply  # current usage
         assert session.profile.name == "careful"
 
     def test_model_switch_no_warning_when_usage_within_window(
@@ -446,8 +446,8 @@ class TestModelSwitch:
         monkeypatch.setattr("moca.session.build_provider", self._fake_build(new_provider))
         result = session.turn("/model careful")
 
-        assert "warning" not in result.lower()
-        assert "switched to profile 'careful'" in result
+        assert "warning" not in result.reply.lower()
+        assert "switched to profile 'careful'" in result.reply
 
     def test_model_switch_verified_against_two_base_urls(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -559,7 +559,7 @@ class TestTranscriptCommand:
         assert (project / "src" / "app.py").read_text() == "value = 42"
 
         # Now /transcript — should render every event type readably.
-        out = session.turn("/transcript")
+        out = session.turn("/transcript").reply
 
         assert f"Transcript for {project}" in out
         assert "[user] write app.py" in out
@@ -581,7 +581,7 @@ class TestTranscriptCommand:
         config = load_config(project, home=home)
         session, _ = self._make_session_with_transcript(tmp_path, config)
 
-        out = session.turn("/transcript")
+        out = session.turn("/transcript").reply
         assert "(no transcript events yet)" not in out
         assert "[model_switch] Active profile: fast" in out
 
@@ -605,7 +605,7 @@ class TestTranscriptCommand:
         session2, _ = self._make_session_with_transcript(tmp_path, config)
         session2.turn("two")
 
-        out = session2.turn("/transcript")
+        out = session2.turn("/transcript").reply
         assert "[user] one" in out
         assert "[user] two" in out
         assert "[model_switch] Active profile: fast" in out
@@ -720,7 +720,7 @@ fallback_chain: [fast, careful, backup]
 
         reply = session.turn("hello")
 
-        assert reply == "failover reply"
+        assert reply.reply == "failover reply"
         assert session.profile.name == "careful"
         # fast was tried once (failed), careful was tried once (succeeded).
         assert len(providers["fast"].requests) == 1
@@ -780,7 +780,7 @@ fallback_chain: [fast, careful, backup]
 
         reply = session.turn("hello")
 
-        assert reply == "backup wins"
+        assert reply.reply == "backup wins"
         assert session.profile.name == "backup"
         assert len(fast.requests) == 1
         assert len(careful.requests) == 1
