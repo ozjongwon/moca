@@ -25,11 +25,16 @@ from moca.loop import (
     run_turn,
 )
 from moca.provider import (
+    AuthError,
     Done,
     FakeProvider,
     OpenAICompatibleProvider,
     Provider,
+    ProviderError,
     ProviderEvent,
+    ProviderStreamError,
+    RateLimitError,
+    ServerError,
     TextDelta,
     Usage,
 )
@@ -51,6 +56,26 @@ _FAKE_SCRIPT: list[ProviderEvent] = [
     ),
     Done(stop_reason="end_turn"),
 ]
+
+# ProviderError subclasses that trigger a Fallback Chain walk (CONTEXT.md /
+# ARCHITECTURE.md: auth, rate-limit, server errors). Other ProviderError
+# subclasses (tool/model noise) and plain ProviderStreamError do not.
+_FAILOVER_TRIGGERS: tuple[type[ProviderError], ...] = (
+    AuthError,
+    RateLimitError,
+    ServerError,
+)
+
+
+def _failure_reason(error: ProviderError) -> str:
+    """Map a failover-triggering error to a short reason string."""
+    if isinstance(error, AuthError):
+        return "auth"
+    if isinstance(error, RateLimitError):
+        return "rate_limit"
+    if isinstance(error, ServerError):
+        return "server"
+    return error.__class__.__name__.lower()
 
 
 def build_provider(profile: ModelProfile) -> tuple[Provider, list[str]]:
@@ -239,6 +264,54 @@ class Session:
                 )
 
         self.history.append({"role": "user", "content": user_text})
+        # Failover: the loop owns the failover *mechanism* (ARCHITECTURE.md:
+        # "loop ... Handles cancel and Fallback Chain failover"). Session owns
+        # the stateful part: walking config.fallback_chain, building each
+        # candidate's provider, recording model_switch with the failure reason,
+        # and switching the Active Profile. Reachability is proven by the
+        # loop actually re-running the Step on each replacement provider.
+        config = self.config
+        chain = config.fallback_chain if config is not None else []
+        # Profiles that already failed this turn; never re-attempted, so the
+        # chain walk always terminates (loop-owned retry via on_failover).
+        tried: set[str] = {self.profile.name}
+
+        def on_failover(error: ProviderStreamError) -> Provider | None:
+            """Walk the fallback chain for the first reachable provider."""
+            if not isinstance(error, _FAILOVER_TRIGGERS):
+                return None
+            for name in chain:
+                if name in tried:
+                    continue
+                if config is None or name not in config.profiles:
+                    continue
+                candidate = config.profiles[name]
+                try:
+                    built, _ = build_provider(candidate)
+                except Exception:
+                    # Can't even build this profile; mark tried and move on.
+                    tried.add(name)
+                    continue
+                previous_name = self.profile.name
+                self.profile = candidate
+                self.provider = built
+                transcript.append(
+                    transcript.Event(
+                        type=transcript.MODEL_SWITCH,
+                        data={
+                            "profile": candidate.name,
+                            "previous": previous_name,
+                            "reason": "failover",
+                            "failure_reason": _failure_reason(error),
+                        },
+                    ),
+                    self.project_dir,
+                )
+                tried.add(name)
+                return built
+            # Chain exhausted: no reachable profile.
+            return None
+
         try:
             result = run_turn(
                 user_text=user_text,
@@ -251,6 +324,7 @@ class Session:
                 max_steps=self.limits.max_steps,
                 on_event=emit,
                 on_approval=on_approval,
+                on_failover=on_failover,
                 project_dir=self.project_dir,
                 failure_warn=self.limits.failure_warn,
                 failure_stop=self.limits.failure_stop,
@@ -258,8 +332,9 @@ class Session:
                 context_window=self.profile.context_window,
             )
         except StepFailure as exc:
-            # Keep the cli boundary stable: provider stream errors surface as
-            # ProviderStreamError (ticket #3 contract preserved).
+            # Only failover-triggering errors walk the chain (handled inside
+            # run_turn via on_failover). Connection failures and tool/model
+            # noise propagate unchanged (ticket #3 contract preserved).
             raise exc.error from exc
         reply = result.reply
         self.history.append({"role": "assistant", "content": reply})

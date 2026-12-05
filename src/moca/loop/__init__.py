@@ -14,15 +14,30 @@ from pathlib import Path
 from typing import Any, cast
 
 from moca.provider import (
+    AuthError,
     Provider,
+    ProviderError,
     ProviderRequest,
     ProviderStreamError,
+    RateLimitError,
+    ServerError,
     TextDelta,
     ToolCall,
     Usage,
 )
 from moca.safety import ASK, DENY
 from moca.tools import ToolContext, ToolRegistry
+
+# ProviderError subclasses that trigger a Fallback Chain walk: auth,
+# rate-limit, and server errors. Tool/model noise and plain connection
+# failures do not.
+_FAILOVER_TRIGGERS: tuple[type[ProviderError], ...] = (AuthError, RateLimitError, ServerError)
+
+# Callback invoked by the loop when a failover-triggering error breaks a Step.
+# Returns a replacement Provider (first reachable in the chain) or None when
+# the chain is exhausted.
+FailoverCallback = Callable[[ProviderStreamError], Provider | None]
+
 
 StepCapMessage = (
     "[moca] reached the step limit ({max_steps} steps) for this turn — "
@@ -125,6 +140,7 @@ def run_turn(
     max_steps: int = 100,
     on_event: Callable[[LoopEvent], None] | None = None,
     on_approval: Callable[[ApprovalEvent], bool] | None = None,
+    on_failover: FailoverCallback | None = None,
     project_dir: Path | None = None,
     *,
     failure_warn: int = 3,
@@ -203,6 +219,23 @@ def run_turn(
                     step_usage = event.usage
                     break
         except ProviderStreamError as exc:
+            # Failover: on a failover-triggering error, ask the caller for a
+            # replacement provider (first reachable in the fallback chain) and
+            # retry the same Step on it. The caller (Session) owns the chain
+            # walk, transcript recording and provider building; the loop owns
+            # the failover *mechanism* (ARCHITECTURE.md: loop handles failover).
+            # steps is already incremented for this attempt, so a retry reuses
+            # the same step number (no double-count toward max_steps).
+            if on_failover is not None and isinstance(exc, _FAILOVER_TRIGGERS):
+                replacement = on_failover(exc)
+                if replacement is not None:
+                    # A failed step's partial text must not leak into the
+                    # retried step on the replacement provider.
+                    provider = replacement
+                    reply_chunks.clear()
+                    step_text.clear()
+                    steps -= 1
+                    continue
             raise StepFailure(error=exc, reply_chunks=reply_chunks) from exc
 
         messages.append(_assistant_message("".join(step_text), pending_calls))

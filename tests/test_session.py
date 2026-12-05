@@ -1,7 +1,7 @@
 """Session end-to-end with FakeProvider: the ticket's zero-network acceptance test."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -11,10 +11,15 @@ from moca.config import Config, ModelProfile, load_config
 from moca.context import collect
 from moca.loop import ApprovalEvent
 from moca.provider import (
+    AuthError,
     Done,
     FakeProvider,
     Provider,
+    ProviderError,
     ProviderEvent,
+    ProviderStreamError,
+    RateLimitError,
+    ServerError,
     TextDelta,
     Usage,
 )
@@ -484,3 +489,255 @@ class TestModelSwitch:
         assert session.profile.base_url == "https://api.deepseek.com/v1"
 
         # Both profiles reachable through the same switch path (no code change).
+
+
+class TestFallbackChain:
+    """T11: Fallback Chain failover between profiles.
+
+    Failover is automatic: when the Active Profile's provider raises a
+    failover-triggering ProviderError (auth/rate-limit/server), the session
+    walks ``config.fallback_chain`` in order, switches to the first reachable
+    profile, records ``model_switch`` with the failure reason in the
+    Transcript, and retries the Step. Chain exhausted -> clear error,
+    transcript preserved, session ends cleanly.
+
+    Uses scripted FakeProviders plus a monkeypatched ``build_provider`` that
+    maps profile names to providers (no network).
+    """
+
+    def _make_config(self, tmp_path: Path) -> Config:
+        home = tmp_path / "home"
+        project = tmp_path / "project"
+        (home / ".moca").mkdir(parents=True)
+        (project / ".moca").mkdir(parents=True)
+        (home / ".moca" / "config.yaml").write_text(
+            """
+profiles:
+  fast:
+    provider: openai-compatible
+    base_url: https://api.fast.example/v1
+    model: fast-model
+    api_key_env: FAST_API_KEY
+  careful:
+    provider: openai-compatible
+    base_url: https://api.careful.example/v1
+    model: careful-model
+    api_key_env: CAREFUL_API_KEY
+  backup:
+    provider: openai-compatible
+    base_url: https://api.backup.example/v1
+    model: backup-model
+    api_key_env: BACKUP_API_KEY
+default_profile: fast
+fallback_chain: [fast, careful, backup]
+"""
+        )
+        return load_config(project, home=home)
+
+    def _make_session(
+        self,
+        tmp_path: Path,
+        config: Config,
+        profile_name: str = "fast",
+        providers: Mapping[str, Provider] | None = None,
+    ) -> tuple[Session, Config, Mapping[str, Provider] | None]:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        providers = providers or {}
+        session = Session(
+            profile=config.profiles[profile_name],
+            provider=providers.get(profile_name, FakeProvider()),
+            project_dir=project,
+            config=config,
+            skills_dirs=[".moca/skills"],
+        )
+        return session, config, providers
+
+    @staticmethod
+    def _build_map(
+        providers: dict[str, FakeProvider],
+    ) -> Callable[[ModelProfile], tuple[Provider, list[str]]]:
+        def build(profile: ModelProfile) -> tuple[Provider, list[str]]:
+            return providers[profile.name], []
+
+        return build
+
+    def _failover_providers(
+        self,
+        *,
+        failing_script: list[ProviderEvent] | None = None,
+        failing_errors: list[ProviderStreamError] | None = None,
+        reachable_script: list[ProviderEvent] | None = None,
+    ) -> dict[str, FakeProvider]:
+        """fast fails (auth), careful succeeds, backup unused."""
+        failing = failing_script or [
+            TextDelta(text="partial"),
+        ]
+        reachable = reachable_script or [
+            TextDelta(text="failover reply"),
+            Done(stop_reason="end_turn"),
+        ]
+        fast = FakeProvider(scripts=[failing], errors=failing_errors or [])
+        careful = FakeProvider(scripts=[reachable])
+        backup = FakeProvider(
+            scripts=[[TextDelta(text="backup reply"), Done(stop_reason="end_turn")]]
+        )
+        return {"fast": fast, "careful": careful, "backup": backup}
+
+    def test_failover_auth_then_succeeds_on_first_reachable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AuthError on fast: walk chain -> careful handles the retry."""
+        config = self._make_config(tmp_path)
+        providers = self._failover_providers(
+            failing_errors=[AuthError("HTTP 401: key rejected")],
+        )
+        session, _, _ = self._make_session(
+            tmp_path, config, profile_name="fast", providers=providers
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._build_map(providers))
+
+        reply = session.turn("hello")
+
+        assert reply == "failover reply"
+        assert session.profile.name == "careful"
+        # fast was tried once (failed), careful was tried once (succeeded).
+        assert len(providers["fast"].requests) == 1
+        assert len(providers["careful"].requests) == 1
+        assert len(providers["backup"].requests) == 0
+
+    def test_failover_records_model_switch_with_reason(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The failover switch is recorded as model_switch with reason='failover'."""
+        config = self._make_config(tmp_path)
+        providers = self._failover_providers(
+            failing_errors=[RateLimitError("HTTP 429: rate limited")],
+        )
+        session, _, _ = self._make_session(
+            tmp_path, config, profile_name="fast", providers=providers
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._build_map(providers))
+
+        session.turn("hello")
+
+        path = transcript.session_path(tmp_path / "project")
+        events = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        switches = [e for e in events if e["type"] == "model_switch"]
+        # Startup event + one failover switch.
+        assert len(switches) == 2
+        failover = switches[-1]
+        assert failover["data"]["profile"] == "careful"
+        assert failover["data"]["previous"] == "fast"
+        assert failover["data"]["reason"] == "failover"
+        assert failover["data"]["failure_reason"] == "rate_limit"
+
+    def test_failover_walks_chain_in_order(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """fast auth-fails, careful server-fails, backup succeeds."""
+        config = self._make_config(tmp_path)
+        fast = FakeProvider(scripts=[[]], errors=[AuthError("HTTP 401")])
+        careful = FakeProvider(scripts=[[]], errors=[ServerError("HTTP 503")])
+        backup = FakeProvider(
+            scripts=[[TextDelta(text="backup wins"), Done(stop_reason="end_turn")]]
+        )
+        providers = {"fast": fast, "careful": careful, "backup": backup}
+        session, _, _ = self._make_session(
+            tmp_path, config, profile_name="fast", providers=providers
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._build_map(providers))
+
+        reply = session.turn("hello")
+
+        assert reply == "backup wins"
+        assert session.profile.name == "backup"
+        assert len(fast.requests) == 1
+        assert len(careful.requests) == 1
+        assert len(backup.requests) == 1
+
+    def test_failover_chain_exhausted_raises_clear_error_preserves_transcript(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every profile fails -> ProviderError propagated, transcript preserved."""
+        config = self._make_config(tmp_path)
+        fast = FakeProvider(scripts=[[]], errors=[AuthError("HTTP 401")])
+        careful = FakeProvider(scripts=[[]], errors=[RateLimitError("HTTP 429")])
+        backup = FakeProvider(scripts=[[]], errors=[ServerError("HTTP 500")])
+        providers = {"fast": fast, "careful": careful, "backup": backup}
+        session, _, _ = self._make_session(
+            tmp_path, config, profile_name="fast", providers=providers
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._build_map(providers))
+
+        with pytest.raises(ProviderError):
+            session.turn("hello")
+
+        # Session ends on the last-tried profile (backup), no successful switch.
+        # Transcript still intact: startup model_switch + one failover
+        # model_switch per failed profile (fast->careful auth, careful->backup
+        # rate_limit), each recorded with reason='failover'.
+        path = transcript.session_path(tmp_path / "project")
+        events = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        switches = [e for e in events if e["type"] == "model_switch"]
+        # Startup + one failover switch per failed profile in the chain.
+        assert len(switches) == 3
+        assert switches[0]["data"]["profile"] == "fast"  # startup
+        assert switches[1]["data"]["reason"] == "failover"
+        assert switches[1]["data"]["failure_reason"] == "auth"
+        assert switches[1]["data"]["profile"] == "careful"
+        assert switches[2]["data"]["reason"] == "failover"
+        assert switches[2]["data"]["failure_reason"] == "rate_limit"
+        assert switches[2]["data"]["profile"] == "backup"
+        assert session.profile.name == "backup"
+
+    def test_non_failover_provider_error_not_swallowed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A plain ProviderStreamError (connection) is not a failover trigger."""
+        config = self._make_config(tmp_path)
+        fast = FakeProvider(scripts=[[]], errors=[ProviderStreamError("connection reset")])
+        providers = {"fast": fast}
+        session, _, _ = self._make_session(
+            tmp_path, config, profile_name="fast", providers=providers
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._build_map(providers))
+
+        with pytest.raises(ProviderStreamError, match="connection reset"):
+            session.turn("hello")
+        assert session.profile.name == "fast"
+
+    def test_tool_model_noise_does_not_trigger_failover(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Criterion 1: tool/model noise (ProviderError subclass not in the
+        trigger set) does not walk the chain."""
+        config = self._make_config(tmp_path)
+
+        class ToolNoise(ProviderError):
+            """A ProviderError that is NOT a failover trigger (tool/model noise)."""
+
+        fast = FakeProvider(scripts=[[]], errors=[ToolNoise("tool schema invalid")])
+        providers = {"fast": fast}
+        session, _, _ = self._make_session(
+            tmp_path, config, profile_name="fast", providers=providers
+        )
+
+        monkeypatch.setattr("moca.session.build_provider", self._build_map(providers))
+
+        with pytest.raises(ToolNoise, match="tool schema invalid"):
+            session.turn("hello")
+        assert session.profile.name == "fast"
