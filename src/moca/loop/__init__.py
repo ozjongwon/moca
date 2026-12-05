@@ -126,7 +126,7 @@ def run_turn(
     system: str,
     history: Sequence[Mapping[str, Any]],
     provider: Provider,
-    model: str,
+    model: str | Callable[[], str],
     tools: ToolRegistry,
     safety: Any,
     max_steps: int = 100,
@@ -188,8 +188,12 @@ def run_turn(
         steps += 1
         emit(StepStart(step=steps))
 
+        # Resolve model fresh each Step so a failover-driven profile switch
+        # inside ``on_failover`` (which mutates session.profile) is picked up
+        # by the retried Step instead of reusing the stale model name.
+        model_name = model() if callable(model) else model
         request = ProviderRequest(
-            model=model,
+            model=model_name,
             system=system,
             messages=list(messages),
             tools=tools.specs(),

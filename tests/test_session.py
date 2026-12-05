@@ -606,6 +606,9 @@ fallback_chain: [fast, careful, backup]
         assert len(providers["fast"].requests) == 1
         assert len(providers["careful"].requests) == 1
         assert len(providers["backup"].requests) == 0
+        # The retried Step uses careful's model, not fast's stale model.
+        assert providers["fast"].requests[0].model == "fast-model"
+        assert providers["careful"].requests[0].model == "careful-model"
 
     def test_failover_records_model_switch_with_reason(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
