@@ -194,7 +194,7 @@ def _stream_turn(session: Session, user_text: str, one_shot: bool = False) -> bo
     # sees the outcome. Skill turns (/<skill>) stream their reply via render,
     # so they must not be printed again here.
     command, _, _ = stripped[1:].partition(" ")
-    if command == "model":
+    if command in {"model", "transcript"}:
         console.print(result)
     return not rejected
 

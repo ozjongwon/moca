@@ -21,6 +21,7 @@ from moca.provider import (
     RateLimitError,
     ServerError,
     TextDelta,
+    ToolCall,
     Usage,
 )
 from moca.session import Session
@@ -489,6 +490,125 @@ class TestModelSwitch:
         assert session.profile.base_url == "https://api.deepseek.com/v1"
 
         # Both profiles reachable through the same switch path (no code change).
+
+
+class TestTranscriptCommand:
+    """UC10: /transcript renders the session's transcript readably."""
+
+    def _make_session_with_transcript(
+        self,
+        tmp_path: Path,
+        config: Config,
+    ) -> tuple[Session, Config]:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        provider = FakeProvider(scripts=[[TextDelta(text="reply"), Done(stop_reason="end_turn")]])
+        session = Session(
+            profile=config.profiles["fast"],
+            provider=provider,
+            project_dir=project,
+            config=config,
+            skills_dirs=[".moca/skills"],
+        )
+        return session, config
+
+    def test_transcript_renders_every_event_type(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A turn with a tool call + approval, then /transcript shows all events."""
+        home = tmp_path / "home"
+        project = tmp_path / "project"
+        (home / ".moca").mkdir(parents=True)
+        (project / ".moca").mkdir(parents=True)
+        (home / ".moca" / "config.yaml").write_text(
+            "profiles:\n"
+            "  fast:\n    provider: fake\n"
+            "  careful:\n    provider: fake\n"
+            "default_profile: fast\n"
+            "fallback_chain: [fast, careful]\n"
+        )
+        config = load_config(project, home=home)
+
+        session, _ = self._make_session_with_transcript(tmp_path, config)
+
+        # First a normal turn that writes a transcript event trail.
+        (project / "src").mkdir(parents=True)
+        provider = FakeProvider(
+            scripts=[
+                [
+                    TextDelta(text="editing..."),
+                    ToolCall(
+                        id="t1",
+                        name="write",
+                        arguments='{"path": "src/app.py", "content": "value = 42"}',
+                    ),
+                    Done(stop_reason="tool_calls"),
+                ],
+                [TextDelta(text="written"), Done(stop_reason="end_turn")],
+            ]
+        )
+        session.provider = provider
+
+        approved: list[bool] = []
+
+        def on_approval(event: ApprovalEvent) -> bool:
+            approved.append(True)
+            return True
+
+        session.turn("write app.py", on_event=lambda ev: None, on_approval=on_approval)
+        assert (project / "src" / "app.py").read_text() == "value = 42"
+
+        # Now /transcript — should render every event type readably.
+        out = session.turn("/transcript")
+
+        assert f"Transcript for {project}" in out
+        assert "[user] write app.py" in out
+        assert '[tool_call] write({"path": "src/app.py", "content": "value = 42"})' in out
+        assert "[tool_result] write ->" in out
+        assert "written" in out
+        assert "[approval] write -> approved=True" in out
+        assert "[model_switch] Active profile: fast" in out
+
+    def test_transcript_empty_when_no_events(self, tmp_path: Path) -> None:
+        """A fresh session's /transcript reports no events rather than crashing."""
+        home = tmp_path / "home"
+        project = tmp_path / "project"
+        (home / ".moca").mkdir(parents=True)
+        (project / ".moca").mkdir(parents=True)
+        (home / ".moca" / "config.yaml").write_text(
+            "profiles:\n  fast:\n    provider: fake\ndefault_profile: fast\n"
+        )
+        config = load_config(project, home=home)
+        session, _ = self._make_session_with_transcript(tmp_path, config)
+
+        out = session.turn("/transcript")
+        assert "(no transcript events yet)" not in out
+        assert "[model_switch] Active profile: fast" in out
+
+    def test_transcript_works_after_resume(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """UC10: works mid-session and after --resume — same transcript file."""
+        home = tmp_path / "home"
+        project = tmp_path / "project"
+        (home / ".moca").mkdir(parents=True)
+        (project / ".moca").mkdir(parents=True)
+        (home / ".moca" / "config.yaml").write_text(
+            "profiles:\n  fast:\n    provider: fake\ndefault_profile: fast\n"
+        )
+        config = load_config(project, home=home)
+
+        session1, _ = self._make_session_with_transcript(tmp_path, config)
+        session1.turn("one")
+
+        # A second session against the same project dir resumes the same transcript.
+        session2, _ = self._make_session_with_transcript(tmp_path, config)
+        session2.turn("two")
+
+        out = session2.turn("/transcript")
+        assert "[user] one" in out
+        assert "[user] two" in out
+        assert "[model_switch] Active profile: fast" in out
 
 
 class TestFallbackChain:

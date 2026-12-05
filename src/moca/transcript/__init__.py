@@ -115,3 +115,99 @@ def replay(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 state["model_switches"].append(data)
 
     return messages, state
+
+
+def read_events(path: Path) -> list[dict[str, Any]]:
+    """Read every event from a transcript file, in order (empty if missing)."""
+    events: list[dict[str, Any]] = []
+    if not path.is_file():
+        return events
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            events.append(cast(dict[str, Any], json.loads(line)))
+    return events
+
+
+_RESULT_TRUNCATE = 120  # chars shown for a tool result before truncation
+
+
+def truncate_result(text: str) -> str:
+    """Truncate a tool result for readable transcript display."""
+    if len(text) <= _RESULT_TRUNCATE:
+        return text
+    return text[:_RESULT_TRUNCATE] + f" … ({len(text)} chars total)"
+
+
+def render_event(etype: str, data: dict[str, Any]) -> str:
+    """Render one transcript event to a readable line (UC10 vocabulary)."""
+    if etype == USER:
+        return f"[user] {data.get('content', '')}"
+    if etype == ASSISTANT:
+        content = str(data.get("content", ""))
+        usage_raw = cast(list[dict[str, Any]] | None, data.get("usage")) or []
+        usage = usage_raw
+        usage_str = ""
+        if usage:
+            last = usage[-1]
+            usage_str = f"  (in={last.get('input_tokens', 0)} out={last.get('output_tokens', 0)})"
+        return f"[assistant] {content}{usage_str}"
+    if etype == TOOL_CALL:
+        return f"[tool_call] {data.get('name', '')}({data.get('arguments', '')})"
+    if etype == TOOL_RESULT:
+        name = data.get("name", "")
+        result = truncate_result(str(data.get("result", "")))
+        tag = " [error]" if data.get("is_error") else ""
+        return f"[tool_result] {name} -> {result}{tag}"
+    if etype == SKILL_LOAD:
+        return f"[skill_load] skill={data.get('skill', '')} arguments={data.get('arguments', '')!r}"
+    if etype == MODEL_SWITCH:
+        profile = data.get("profile", "")
+        previous = data.get("previous")
+        reason = data.get("reason")
+        failure_reason = data.get("failure_reason")
+        if previous is not None:
+            line = f"[model_switch] {previous} -> {profile}"
+        else:
+            line = f"[model_switch] Active profile: {profile}"
+        parts: list[str] = []
+        if reason:
+            parts.append(f"reason={reason}")
+        if failure_reason:
+            parts.append(f"failure_reason={failure_reason}")
+        if parts:
+            line += " (" + ", ".join(parts) + ")"
+        return line
+    if etype == APPROVAL:
+        name = data.get("name", "")
+        approved = data.get("approved", False)
+        return f"[approval] {name} -> approved={approved}"
+    if etype == GUARDRAIL:
+        return f"[guardrail] {data.get('kind', '')}: {data.get('message', '')}"
+    return f"[{etype}] {data}"
+
+
+def render(events: list[dict[str, Any]], project_dir: Path | None = None) -> str:
+    """Render transcript events into human-readable text (UC10).
+
+    Covers every event type — user, assistant, tool_call, tool_result,
+    skill_load, model_switch, approval, guardrail — using CONTEXT.md
+    vocabulary throughout. Tool results are truncated with a clear marker;
+    model switches show from -> to and reason; approvals show the decision.
+    """
+    if not events:
+        return "(no transcript events yet)"
+    target = project_dir if project_dir is not None else Path(".")
+    lines: list[str] = [f"Transcript for {target} — {len(events)} event(s)", ""]
+    current_step: int | None = None
+    for event in events:
+        etype = cast(str, event.get("type") or "")
+        data = cast(dict[str, Any], event.get("data") or {})
+        step = event.get("step")
+        if step is not None and step != current_step:
+            current_step = step
+            lines.append(f"--- Step {step} ---")
+        lines.append(render_event(etype, data))
+    return "\n".join(lines)

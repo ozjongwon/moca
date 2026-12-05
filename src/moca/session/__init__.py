@@ -42,8 +42,9 @@ from moca.tools import create_default_tools
 _BASE_SYSTEM_PROMPT = "You are moca, a lightweight skills-first coding agent."
 
 # Harness-level slash commands resolved before the Skill Registry
-# (ARCHITECTURE.md session module). Currently only /model (UC7).
-_HARNESS_COMMANDS: frozenset[str] = frozenset({"model"})
+# (ARCHITECTURE.md session module). Currently /model (UC7) and /transcript
+# (UC10).
+_HARNESS_COMMANDS: frozenset[str] = frozenset({"model", "transcript"})
 
 # The zero-network smoke profile: `provider: fake` in config.yaml.
 _FAKE_SCRIPT: list[ProviderEvent] = [
@@ -449,6 +450,8 @@ class Session:
 
         # Harness-level slash commands (ARCHITECTURE.md session module).
         if name in _HARNESS_COMMANDS:
+            if name == "transcript":
+                return self._handle_transcript(args.strip())
             return self._handle_model_switch(args.strip())
 
         return self._run_skill_turn(stripped, on_event=on_event, on_approval=on_approval)
@@ -525,6 +528,19 @@ class Session:
             out.append(f"[moca] warning: {w}")
         out.append(f"switched to profile '{profile_name}'")
         return "\n".join(out)
+
+    def _handle_transcript(self, args: str) -> str:
+        """Render this Session's transcript in readable form (UC10).
+
+        Replays the transcript for this project directory and renders every
+        event type using CONTEXT.md vocabulary: user/assistant messages,
+        tool calls with arguments and truncated results, skill loads,
+        model switches (from -> to and reason), approvals (decision) and
+        guardrails. Prints "(no transcript events yet)" when empty.
+        """
+        path = transcript.session_path(self.project_dir)
+        events = transcript.read_events(path)
+        return transcript.render(events, project_dir=self.project_dir)
 
     def banner(self) -> str:
         """Startup line: Active Profile name and skills-discovered count."""

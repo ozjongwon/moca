@@ -254,3 +254,206 @@ def test_replay_derives_context_used_from_last_step_input_tokens(tmp_path: Path)
     _, state = transcript.replay(transcript.session_path(project))
     # The last assistant event's input_tokens (not a cumulative sum).
     assert state["context_used"] == 11
+
+
+class TestReadEvents:
+    """read_events returns every event in order, empty for missing files."""
+
+    def test_read_events_roundtrip(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        path = transcript.session_path(project)
+        transcript.append(
+            transcript.Event(type=transcript.USER, data={"content": "hello"}),
+            project_dir=project,
+        )
+        transcript.append(
+            transcript.Event(
+                type=transcript.TOOL_CALL,
+                data={"name": "read", "arguments": '{"path": "a.py"}'},
+            ),
+            project_dir=project,
+        )
+
+        events = transcript.read_events(path)
+        assert [e["type"] for e in events] == ["user", "tool_call"]
+        assert events[0]["data"]["content"] == "hello"
+        assert events[1]["data"]["name"] == "read"
+
+    def test_read_events_missing_file_is_empty(self, tmp_path: Path) -> None:
+        missing = tmp_path / "nope" / "sessions" / "missing.jsonl"
+        assert transcript.read_events(missing) == []
+
+
+class TestRenderEvent:
+    """_render_event covers every event type (UC10 vocabulary)."""
+
+    def test_user(self) -> None:
+        assert transcript.render_event("user", {"content": "hello"}) == "[user] hello"
+
+    def test_assistant_with_usage(self) -> None:
+        out = transcript.render_event(
+            "assistant",
+            {"content": "hi", "usage": [{"input_tokens": 3, "output_tokens": 4}]},
+        )
+        assert out == "[assistant] hi  (in=3 out=4)"
+
+    def test_assistant_without_usage(self) -> None:
+        assert transcript.render_event("assistant", {"content": "hi"}) == "[assistant] hi"
+
+    def test_tool_call(self) -> None:
+        out = transcript.render_event(
+            "tool_call", {"name": "read", "arguments": '{"path": "a.py"}'}
+        )
+        assert out == '[tool_call] read({"path": "a.py"})'
+
+    def test_tool_result(self) -> None:
+        out = transcript.render_event(
+            "tool_result", {"name": "read", "result": "file contents", "is_error": False}
+        )
+        assert out == "[tool_result] read -> file contents"
+
+    def test_tool_result_error_tagged(self) -> None:
+        out = transcript.render_event(
+            "tool_result", {"name": "bash", "result": "boom", "is_error": True}
+        )
+        assert out == "[tool_result] bash -> boom [error]"
+
+    def test_tool_result_truncated(self) -> None:
+        long_result = "x" * 200
+        out = transcript.render_event(
+            "tool_result", {"name": "read", "result": long_result, "is_error": False}
+        )
+        assert out.startswith("[tool_result] read -> ")
+        assert out.endswith(" … (200 chars total)")
+        assert "x" * 120 in out  # first 120 chars shown
+
+    def test_skill_load(self) -> None:
+        out = transcript.render_event("skill_load", {"skill": "tdd", "arguments": "fix login"})
+        assert out == "[skill_load] skill=tdd arguments='fix login'"
+
+    def test_model_switch_startup(self) -> None:
+        out = transcript.render_event("model_switch", {"profile": "fast"})
+        assert out == "[model_switch] Active profile: fast"
+
+    def test_model_switch_user_with_reason(self) -> None:
+        out = transcript.render_event(
+            "model_switch",
+            {"profile": "careful", "previous": "fast", "reason": "user"},
+        )
+        assert out == "[model_switch] fast -> careful (reason=user)"
+
+    def test_model_switch_failover(self) -> None:
+        out = transcript.render_event(
+            "model_switch",
+            {
+                "profile": "careful",
+                "previous": "fast",
+                "reason": "failover",
+                "failure_reason": "rate_limit",
+            },
+        )
+        assert out == "[model_switch] fast -> careful (reason=failover, failure_reason=rate_limit)"
+
+    def test_approval(self) -> None:
+        assert transcript.render_event("approval", {"name": "write", "approved": True}) == (
+            "[approval] write -> approved=True"
+        )
+        assert transcript.render_event("approval", {"name": "write", "approved": False}) == (
+            "[approval] write -> approved=False"
+        )
+
+    def test_guardrail(self) -> None:
+        out = transcript.render_event(
+            "guardrail", {"kind": "context_warn", "message": "budget low"}
+        )
+        assert out == "[guardrail] context_warn: budget low"
+
+    def test_unknown_event_type(self) -> None:
+        out = transcript.render_event("weird", {"foo": 1})
+        assert out == "[weird] {'foo': 1}"
+
+
+class TestRender:
+    """render() assembles the full readable transcript (UC10)."""
+
+    def test_empty_transcript(self) -> None:
+        assert transcript.render([]) == "(no transcript events yet)"
+        assert transcript.render([], project_dir=Path("/tmp")) == "(no transcript events yet)"
+
+    def test_all_event_types_in_order(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        path = transcript.session_path(project)
+        transcript.append(
+            transcript.Event(type=transcript.USER, data={"content": "hi"}), project_dir=project
+        )
+        transcript.append(
+            transcript.Event(
+                type=transcript.TOOL_CALL,
+                data={"name": "read", "arguments": '{"path": "a.py"}'},
+                step=1,
+            ),
+            project_dir=project,
+        )
+        transcript.append(
+            transcript.Event(
+                type=transcript.TOOL_RESULT,
+                data={"name": "read", "result": "content", "is_error": False},
+                step=1,
+            ),
+            project_dir=project,
+        )
+        transcript.append(
+            transcript.Event(
+                type=transcript.MODEL_SWITCH,
+                data={"profile": "careful", "previous": "fast", "reason": "user"},
+                step=2,
+            ),
+            project_dir=project,
+        )
+        transcript.append(
+            transcript.Event(
+                type=transcript.ASSISTANT,
+                data={"content": "done", "usage": [{"input_tokens": 1, "output_tokens": 2}]},
+                step=2,
+            ),
+            project_dir=project,
+        )
+
+        events = transcript.read_events(path)
+        out = transcript.render(events, project_dir=project)
+        assert f"Transcript for {project}" in out
+        assert "5 event(s)" in out
+        assert "--- Step 1 ---" in out
+        assert "--- Step 2 ---" in out
+        assert "[user] hi" in out
+        assert '[tool_call] read({"path": "a.py"})' in out
+        assert "[tool_result] read -> content" in out
+        assert "[model_switch] fast -> careful (reason=user)" in out
+        assert "[assistant] done  (in=1 out=2)" in out
+
+    def test_steps_group_events(self, tmp_path: Path) -> None:
+        project = tmp_path / "project"
+        project.mkdir(exist_ok=True)
+        path = transcript.session_path(project)
+        transcript.append(
+            transcript.Event(type=transcript.USER, data={"content": "one"}), project_dir=project
+        )
+        transcript.append(
+            transcript.Event(type=transcript.ASSISTANT, data={"content": "two"}),
+            project_dir=project,
+        )
+        out = transcript.render(transcript.read_events(path))
+        assert out.count("--- Step ") == 0  # no step metadata -> no step headers
+
+
+class TestTruncateResult:
+    def test_short_result_not_truncated(self) -> None:
+        assert transcript.truncate_result("short") == "short"
+
+    def test_long_result_truncated(self) -> None:
+        long_result = "x" * 150
+        out = transcript.truncate_result(long_result)
+        assert out.endswith(" … (150 chars total)")
+        assert out.startswith("x" * 120)
