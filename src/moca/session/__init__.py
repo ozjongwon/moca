@@ -25,16 +25,13 @@ from moca.loop import (
     run_turn,
 )
 from moca.provider import (
-    AuthError,
+    FAILOVER_TRIGGERS,
     Done,
     FakeProvider,
     OpenAICompatibleProvider,
     Provider,
-    ProviderError,
     ProviderEvent,
     ProviderStreamError,
-    RateLimitError,
-    ServerError,
     TextDelta,
     Usage,
 )
@@ -56,26 +53,6 @@ _FAKE_SCRIPT: list[ProviderEvent] = [
     ),
     Done(stop_reason="end_turn"),
 ]
-
-# ProviderError subclasses that trigger a Fallback Chain walk (CONTEXT.md /
-# ARCHITECTURE.md: auth, rate-limit, server errors). Other ProviderError
-# subclasses (tool/model noise) and plain ProviderStreamError do not.
-_FAILOVER_TRIGGERS: tuple[type[ProviderError], ...] = (
-    AuthError,
-    RateLimitError,
-    ServerError,
-)
-
-
-def _failure_reason(error: ProviderError) -> str:
-    """Map a failover-triggering error to a short reason string."""
-    if isinstance(error, AuthError):
-        return "auth"
-    if isinstance(error, RateLimitError):
-        return "rate_limit"
-    if isinstance(error, ServerError):
-        return "server"
-    return error.__class__.__name__.lower()
 
 
 def build_provider(profile: ModelProfile) -> tuple[Provider, list[str]]:
@@ -278,7 +255,7 @@ class Session:
 
         def on_failover(error: ProviderStreamError) -> Provider | None:
             """Walk the fallback chain for the first reachable provider."""
-            if not isinstance(error, _FAILOVER_TRIGGERS):
+            if not isinstance(error, FAILOVER_TRIGGERS):
                 return None
             for name in chain:
                 if name in tried:
@@ -302,7 +279,7 @@ class Session:
                             "profile": candidate.name,
                             "previous": previous_name,
                             "reason": "failover",
-                            "failure_reason": _failure_reason(error),
+                            "failure_reason": error.reason(),
                         },
                     ),
                     self.project_dir,

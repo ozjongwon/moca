@@ -14,13 +14,11 @@ from pathlib import Path
 from typing import Any, cast
 
 from moca.provider import (
-    AuthError,
+    FAILOVER_TRIGGERS,
+    FailoverCallback,
     Provider,
-    ProviderError,
     ProviderRequest,
     ProviderStreamError,
-    RateLimitError,
-    ServerError,
     TextDelta,
     ToolCall,
     Usage,
@@ -28,15 +26,9 @@ from moca.provider import (
 from moca.safety import ASK, DENY
 from moca.tools import ToolContext, ToolRegistry
 
-# ProviderError subclasses that trigger a Fallback Chain walk: auth,
-# rate-limit, and server errors. Tool/model noise and plain connection
-# failures do not.
-_FAILOVER_TRIGGERS: tuple[type[ProviderError], ...] = (AuthError, RateLimitError, ServerError)
-
 # Callback invoked by the loop when a failover-triggering error breaks a Step.
 # Returns a replacement Provider (first reachable in the chain) or None when
 # the chain is exhausted.
-FailoverCallback = Callable[[ProviderStreamError], Provider | None]
 
 
 StepCapMessage = (
@@ -226,7 +218,7 @@ def run_turn(
             # the failover *mechanism* (ARCHITECTURE.md: loop handles failover).
             # steps is already incremented for this attempt, so a retry reuses
             # the same step number (no double-count toward max_steps).
-            if on_failover is not None and isinstance(exc, _FAILOVER_TRIGGERS):
+            if on_failover is not None and isinstance(exc, FAILOVER_TRIGGERS):
                 replacement = on_failover(exc)
                 if replacement is not None:
                     # A failed step's partial text must not leak into the
