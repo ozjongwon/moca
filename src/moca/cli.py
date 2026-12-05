@@ -216,11 +216,9 @@ def _status_line(session: Session, result: TurnResult, guardrail_state: str | No
     recomputed: step count, input+output tokens this turn, Active Profile, and
     guardrail state when active (failure count / context pct).
     """
-    total_input = sum(u.input_tokens for u in result.steps_usage)
-    total_output = sum(u.output_tokens for u in result.steps_usage)
     parts: list[str] = [
         f"steps={result.steps}",
-        f"tokens={total_input}+{total_output}",
+        f"tokens={result.total_input_tokens}+{result.total_output_tokens}",
         f"profile={session.profile.name}",
     ]
     # Guardrail state only surfaces when it fired this turn.

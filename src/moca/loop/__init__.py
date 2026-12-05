@@ -93,6 +93,14 @@ class TurnResult:
     # 0 when no failures or the count was reset by a non-error result.
     consecutive_failures: int = 0
 
+    @property
+    def total_input_tokens(self) -> int:
+        return sum(u.input_tokens for u in self.steps_usage)
+
+    @property
+    def total_output_tokens(self) -> int:
+        return sum(u.output_tokens for u in self.steps_usage)
+
 
 @dataclass
 class StepFailure(Exception):
