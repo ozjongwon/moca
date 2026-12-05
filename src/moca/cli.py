@@ -225,18 +225,15 @@ def _status_line(session: Session, result: TurnResult, guardrail_state: str | No
     if guardrail_state:
         count_part = f" ({result.consecutive_failures}x)" if result.consecutive_failures else ""
         parts.append(f"guardrail={guardrail_state}{count_part}")
+        # Context pct is guardrail state: show it only when a context
+        # guardrail (warn/stop) fired this turn.
+        if guardrail_state in {"context_warn", "context_stop"} and session.profile.context_window:
+            pct = (session.context_used / session.profile.context_window) * 100
+            parts.append(
+                f"context={session.context_used}/{session.profile.context_window} ({pct:.0f}%)"
+            )
     elif result.stopped_at_cap:
         parts.append("guardrail=step_cap")
-    if (
-        session.profile.context_window
-        and session.context_used
-        and session.profile.context_window > 0
-    ):
-        pct = (session.context_used / session.profile.context_window) * 100
-        context_part = (
-            f"context={session.context_used}/{session.profile.context_window} ({pct:.0f}%)"
-        )
-        parts.append(context_part)
     return "[dim]" + "  ".join(parts) + "[/dim]"
 
 
