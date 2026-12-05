@@ -225,7 +225,8 @@ def _status_line(session: Session, result: TurnResult, guardrail_state: str | No
     ]
     # Guardrail state only surfaces when it fired this turn.
     if guardrail_state:
-        parts.append(f"guardrail={guardrail_state}")
+        count_part = f" ({result.consecutive_failures}x)" if result.consecutive_failures else ""
+        parts.append(f"guardrail={guardrail_state}{count_part}")
     elif result.stopped_at_cap:
         parts.append("guardrail=step_cap")
     if (

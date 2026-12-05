@@ -89,6 +89,9 @@ class TurnResult:
     stopped_by_guardrail: bool = False
     guardrail_message: str | None = None
     steps_usage: list[Usage] = field(default_factory=list[Usage])
+    # Consecutive tool failures at turn end (failure-loop guardrail state).
+    # 0 when no failures or the count was reset by a non-error result.
+    consecutive_failures: int = 0
 
 
 @dataclass
@@ -357,6 +360,7 @@ def run_turn(
         stopped_by_guardrail=stopped_by_guardrail,
         guardrail_message=guardrail_fired.message if guardrail_fired else None,
         steps_usage=result_usage,
+        consecutive_failures=consecutive_failures,
     )
 
 
